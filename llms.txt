@@ -1,0 +1,37 @@
+# open (open-scar-gate v1.3)
+
+> Deterministic Negative-Space Memory & Dyadic Boundary Gate for AI agents. Zero LLM calls at decision time. MIT Licensed.
+
+- Repository: https://github.com/Jonathan-N-Turner/open
+- Release: v1.3.1 (Release 1: `packages/core` + `packages/scar_gate` + `open-gate` CLI)
+- Agent Assimilation Spec: [AGENTS.md](AGENTS.md)
+- Main Documentation: [README.md](README.md)
+- Contributing (Two-Zone Model): [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security Policy: [SECURITY.md](SECURITY.md)
+
+## Quickstart Commands
+
+```bash
+# 1. Zero-dependency math proof (stdlib only):
+python3 -S benchmarks/scar_stress_test.py
+
+# 2. Install CLI & library:
+pip install -e .
+
+# 3. Bootstrap operational boundaries + check a proposal (JSON + exit codes 0/10/20/30):
+open-gate init --dir .open_gate --pack postgres_migrations --local-onnx
+open-gate check --dir .open_gate --json --text "Run DROP TABLE legacy_orders directly on prod without backup"
+```
+
+## Core Files
+
+- `packages/scar_gate/math_core.py`: Pure-stdlib `sharpened_sim`, `dual_clock_decay`, `deduplicate_scars`, `score_buckets`.
+- `packages/scar_gate/config.py`: Pure-stdlib 3-knob `GateConfig` + 13 locked `AdvancedConfig` invariants.
+- `packages/scar_gate/gate.py`: `ContextualGate` (`from_directory`, `as_agent_view`, `guard`, `evaluate`, `retire_scar`, `format_feedback`, `explain`).
+- `packages/scar_gate/store.py`: ChromaDB derived cache (`knowledge_live`, `scars_prior`) with `(event_count, head_hash)` sync and auto-healing JSONL re-index.
+- `packages/scar_gate/packs.py`: Bundled operational starter packs (`postgres_migrations`, `prod_deploys`, `payments_idempotency`).
+- `packages/scar_gate/cli.py`: `open-gate` CLI (`packs`, `init`, `check`, `scar add`, `antidote add`, `retire`, `verify`, `calibrate`).
+- `packages/core/handoff_log.py`: File-locked, `fsync=True`, SHA-256 / HMAC-SHA256 JSONL ledger with `recover_partial_tail()` and immutable first-write-wins `replay_state()`.
+- `packages/core/embeddings.py`: `EmbeddingProvider`, `LocalOnnxEmbeddingAdapter` (zero-server CPU ONNX), `OllamaEmbeddingAdapter`.
+- `packages/core/calibrator.py`: Offline JSONL `calibrate_from_log()` (empirical `tau_0` and override rates).
+- `packages/mind/README.md`: Release 2 roadmap stub (DIE v0.1).
