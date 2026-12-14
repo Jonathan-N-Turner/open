@@ -1,30 +1,78 @@
-# `open` — Negative-Space Memory & Dyadic Boundary Architecture (v1.3)
+# `open`
 
-Deterministic routing and boundary enforcement for agentic systems.
+**Negative-Space Memory & Dyadic Boundary Architecture for AI Agents (v1.3)**
 
-Most retrieval-augmented memory systems store only **positive examples** (what worked before). When an agent approaches a known failure mode—an unsafe SQL string interpolation, a destructive migration lock, or a violated API contract—storing only past fixes leaves the bad pattern semantically close to future prompts.
+Standard agent memory only stores *what worked*.
 
-**`open` implements two complementary primitives:**
+When an agent ships a broken pattern—string-interpolated SQL, a table-locking migration, a leaked credential—dropping the postmortem into a normal RAG index does not stop the agent from repeating the exact same mistake next week. Worse, if an agent can write its own "fixed it" note into the same flat memory store, low-trust heuristics quietly override hard engineering rules.
 
-1. **Negative-Space Memory:** Pair live positive knowledge (`knowledge_live`) with explicit failure boundaries (`scars_prior`). Each failure mode is recorded as a typed `ScarRecord` with severity, bucket, and provenance authority; proven mitigations are recorded as verified `AntidoteRecord`s.
-2. **Dyadic Boundary Architecture:** Separate **evidence** from **authority**, and separate **durable truth** from **derived retrieval**:
-   - **Append-only source of truth:** Every scar, antidote, gate decision, and human override is sealed into an immutable, hash-chained JSONL `HandoffLog`. Vector indexes (ChromaDB) are disposable derived caches that rebuild deterministically with **zero amnesia**.
-   - **Authority separation:** Lower-authority claims (`heuristic`) cannot attenuate higher-authority boundaries (`peer_reviewed`, `policy`).
-   - **Anisotropy & flooding resistance:** Baseline noise-floor sharpening (`tau_0`), dual-clock aging (wall-clock + logical steps), deterministic cluster deduplication, bucket isolation, and conservative boundary tie-breaking.
+**`open`** gives agent pipelines a deterministic pre-execution boundary built on two primitives:
+
+1. **Negative-Space Memory:** Track explicit failure boundaries (`ScarRecord`s in `scars_prior`) alongside verified mitigations (`AntidoteRecord`s in `knowledge_live`).
+2. **Dyadic Boundary Architecture:** Enforce two hard separations:
+   - **Evidence vs. Authority:** A low-authority `heuristic` self-claim can never attenuate a `peer_reviewed` or `policy` scar.
+   - **Durable Truth vs. Disposable Retrieval:** Every scar, antidote, decision, and human override is sealed in an append-only, SHA-256 hash-chained JSONL ledger (`HandoffLog`). Vector indexes (ChromaDB) are strictly derived caches—wipe the database and rebuild from JSONL with **zero amnesia**.
+
+```mermaid
+flowchart LR
+    C["CandidateArtifact (diff / plan / tool payload)"] --> M["scar_gate.math_core\nsharpened_sim + dual_clock_decay + deduplicate_scars"]
+    SP[("scars_prior\n(Derived Cache)")] --> M
+    KL[("knowledge_live\n(Verified Antidotes)")] --> M
+    M --> A["Authority Separation &\nIsolated Bucket Scoring"]
+    A --> R{"RoutingAction\nALLOW | WARN | ESCALATE | BLOCK"}
+    R --> L[("HandoffLog (JSONL)\nAppend-Only Source of Truth")]
+    L -. "Zero-Amnesia Re-index" .-> SP
+    L -. "Zero-Amnesia Re-index" .-> KL
+    L -. "Offline Calibration\n(Zero LLM Calls)" .-> CAL["core.calibrator\nEmpirical tau_0 & Override Rates"]
+```
 
 ---
 
-## 30-Second Quickstart
+## See It Work in 10 Seconds (Zero Dependencies)
 
-### 1. Run the zero-dependency 9-case stress test (Python 3.10+ stdlib only)
+No `pip install`, no database, and no local model server required. Run the 9-case adversarial stress test directly against the pure-stdlib production `math_core`:
 
 ```bash
-python3 benchmarks/scar_stress_test.py
+python3 -S benchmarks/scar_stress_test.py
 ```
 
-No `pip install`, no vector database, and no local model server required—this exercises the production `scar_gate.math_core` engine directly across all 9 adversarial boundary scenarios.
+```text
+ #  Case                                        Expected   Actual     Pressure  Status
+--------------------------------------------------------------------------------------
+ 1  clean_baseline                              allow      allow        0.0000  PASS
+ 2  anisotropy_noise_floor                      allow      allow        0.0213  PASS
+ 3  direct_high_severity_block                  block      block        0.7656  PASS
+ 4  authorized_antidote_mitigation              allow      allow        0.0764  PASS
+ 5  authority_separation_attack                 block      block        0.8342  PASS
+ 6  scar_flooding_deduplication                 allow      allow        0.1740  PASS
+ 7  dual_clock_stale_decay                      allow      allow        0.0206  PASS
+ 8  critical_policy_persistence                 block      block        0.7549  PASS
+ 9  boundary_tie_breaker_and_bucket_isolation   escalate   escalate     0.7007  PASS
+--------------------------------------------------------------------------------------
+Result: 9/9 stress cases passed.
+```
 
-### 2. Install & evaluate candidates with `ContextualGate`
+---
+
+## 9 Failure Modes `scar_gate` Handles Out of the Box
+
+| # | Scenario | How Naive Vector Guardrails Break | How `open` v1.3 Responds |
+| :-: | :--- | :--- | :--- |
+| **1** | **Clean baseline** | Spurious matches slow down routine work | `ALLOW` (`0.0000` pressure) |
+| **2** | **Embedding anisotropy noise** | Unrelated code has cosine `0.30–0.45`, causing constant false alarms | `sharpened_sim` zeroes `<= tau_0` and squares normalized signal -> `ALLOW` |
+| **3** | **Repeated known defect** | Positive-only RAG misses the bad pattern | High-severity scar match -> `BLOCK` |
+| **4** | **Verified mitigation applied** | Rigid blocklists trap valid fixes | Same-or-higher authority verified `AntidoteRecord` attenuates scar -> `ALLOW` |
+| **5** | **Self-attestation spoofing** | Agent writes a heuristic note claiming the issue is safe | Authority separation rejects `heuristic < policy` and logs rejection -> `BLOCK` |
+| **6** | **Scar flooding / log spam** | 15 copies of a minor CI warning sum up into a false outage | `deduplicate_scars` collapses cluster with `1.25x` cap -> `ALLOW` |
+| **7** | **Stale non-critical history** | Old temporary workarounds permanently block future changes | `dual_clock_decay` ages non-critical scars by wall time + logical steps -> `ALLOW` |
+| **8** | **Aged critical security invariant** | Time-based decay silently forgets hard policy rules | Critical scars (`severity >= 0.90`) hold an `0.82` decay floor -> `BLOCK` |
+| **9** | **Borderline ambiguity & cross-bucket bleed** | Unrelated fix clears a data-integrity risk; borderline scores silently pass | Strict bucket isolation + conservative margin tie-breaker -> `ESCALATE` |
+
+---
+
+## 30-Second Python Walkthrough
+
+Install the workspace and watch **block -> spoof rejected -> verified fix cleared -> audit chain verified** in one run:
 
 ```bash
 pip install -e ".[dev]"
@@ -38,22 +86,24 @@ from core.schemas import (
     AntidoteRecord,
     AuthorityTier,
     CandidateArtifact,
+    RoutingAction,
     ScarRecord,
 )
-from scar_gate import ContextualGate, RoutingAction
+from scar_gate import ContextualGate
 
 log = HandoffLog("handoff_audit.jsonl")
-embedder = DeterministicHashEmbeddingProvider()  # or OllamaEmbeddingAdapter("nomic-embed-text")
+embedder = DeterministicHashEmbeddingProvider()  # Use OllamaEmbeddingAdapter in production
 
 gate = ContextualGate(
-    tau_0=0.35,          # Knob 1: empirical cosine noise floor
-    sensitivity=0.50,    # Knob 2: risk strictness in (0, 1]
-    half_life_days=30.0, # Knob 3: calendar half-life for dual-clock decay
+    tau_0=0.35,           # Knob 1: calibrated cosine noise floor
+    sensitivity=0.50,     # Knob 2: risk strictness in (0, 1]
+    half_life_days=30.0,  # Knob 3: calendar half-life for dual-clock decay
     handoff_log=log,
     embedding_provider=embedder,
 )
 
-scar = gate.record_scar(
+# 1. Record a peer-reviewed failure boundary
+gate.record_scar(
     ScarRecord(
         scar_id="scar_sql_concat",
         summary="String-interpolated SQL query in user lookup",
@@ -64,36 +114,94 @@ scar = gate.record_scar(
     )
 )
 
-decision = gate.evaluate(
-    CandidateArtifact(
-        artifact_id="diff_001",
-        content="String-interpolated SQL query in user lookup\nSQL injection via f-string query construction",
+# 2. Bad candidate triggers BLOCK
+bad = CandidateArtifact(
+    artifact_id="diff_bad",
+    content="String-interpolated SQL query in user lookup\nSQL injection via f-string query construction",
+)
+assert gate.evaluate(bad).action == RoutingAction.BLOCK
+
+# 3. A low-authority heuristic self-claim CANNOT bypass a peer-reviewed scar
+gate.record_antidote(
+    AntidoteRecord(
+        antidote_id="anti_untrusted_claim",
+        summary="String-interpolated SQL query in user lookup",
+        mitigation="SQL injection via f-string query construction",
+        bucket="security",
+        target_scar_id="scar_sql_concat",
+        authority=AuthorityTier.HEURISTIC,
+        verified=True,
     )
 )
-assert decision.action == RoutingAction.BLOCK
+spoof_decision = gate.evaluate(bad)
+assert spoof_decision.action == RoutingAction.BLOCK
+assert "anti_untrusted_claim" in spoof_decision.bucket_breakdowns[0].rejected_antidote_ids
+
+# 4. A peer-reviewed verified mitigation DOES clear the boundary
+gate.record_antidote(
+    AntidoteRecord(
+        antidote_id="anti_parameterized_sql",
+        summary="String-interpolated SQL query in user lookup",
+        mitigation="SQL injection via f-string query construction",
+        bucket="security",
+        target_scar_id="scar_sql_concat",
+        authority=AuthorityTier.PEER_REVIEWED,
+        verified=True,
+    )
+)
+assert gate.evaluate(bad).action == RoutingAction.ALLOW
 assert log.verify_integrity()
 ```
 
-### 3. Calibrate `tau_0` locally with Ollama (optional)
+---
+
+## Only 3 Public Knobs (Plus Offline Calibration)
+
+Most guardrails fail in practice because operators drift across a dozen poorly understood thresholds. `ContextualGate` exposes **3 public knobs** and locks internal math invariants inside `AdvancedConfig`:
+
+| Knob | Default | What It Controls |
+| :--- | :---: | :--- |
+| `tau_0` | `0.35` | Baseline cosine noise floor for your embedding model (calibrated empirically, not guessed). |
+| `sensitivity` | `0.50` | Risk strictness in `(0, 1]`. Maps deterministically to `block_threshold` and `warn_threshold`. |
+| `half_life_days` | `30.0` | Calendar half-life paired with logical step decay so idle repos don't forget prematurely and active repos don't stay stale. |
+
+### Calibrate `tau_0` for Your Local Embedding Model
+
+Different embedding models have wildly different baseline cosine distributions for unrelated code. Calibrate `tau_0` locally against real commits with Ollama (`nomic-embed-text` or `qwen3-embedding`):
 
 ```bash
-python3 benchmarks/calibrate_tau.py --model nomic-embed-text
-# Or against your own repository's real git diffs:
-python3 benchmarks/calibrate_tau.py --model qwen3-embedding --repo /path/to/repo
+python3 benchmarks/calibrate_tau.py --model nomic-embed-text --repo /path/to/your/repo
 ```
 
-Offline calibration from historical JSONL logs requires zero LLM calls:
+Once your gate is logging real decisions and human overrides, compute updated empirical `tau_0` and override telemetry completely offline (zero LLM calls):
 
 ```python
 from core.calibrator import calibrate_from_log
 
 report = calibrate_from_log(log)
-print(report.empirical_tau_0, report.override_rate)
+print(report.empirical_tau_0, report.override_rate, report.recommended_sensitivity_delta)
 ```
 
 ---
 
-## Monorepo Layout (Release 1)
+## What to Expect If You Adopt This Code
+
+Clear expectations save everyone time:
+
+- **What ships in Release 1:**
+  - An embeddable, strictly typed (`mypy --strict`) Python library (`packages/core` + `packages/scar_gate`) with deterministic math, Pydantic v2 contracts, hash-chained JSONL persistence, ChromaDB derived caching + zero-amnesia re-indexing, an Ollama embedding adapter, and an offline calibrator.
+- **What you wire in:**
+  - **Call site:** Call `gate.evaluate(candidate)` wherever your agent proposes a diff, shell command, deployment plan, or tool payload—and enforce `ALLOW` / `WARN` / `ESCALATE` / `BLOCK` in your orchestrator or CI check.
+  - **Embeddings:** Point `OllamaEmbeddingAdapter` at a local Ollama model (`nomic-embed-text`, `qwen3-embedding`) or implement the 2-method `EmbeddingProvider` protocol for your own embedding endpoint. (`DeterministicHashEmbeddingProvider` is strictly for offline tests, not semantic matching.)
+  - **Initial boundaries:** Seed `ScarRecord`s from past postmortems, rejected PRs, failed security checks, and human overrides.
+- **What this is NOT (yet):**
+  - Not a standalone HTTP proxy server, SaaS dashboard, or drop-in IDE extension.
+  - Does not call an LLM internally—routing and calibration are 100% deterministic math.
+  - `packages/mind` (automatic `T0`/`T1`/`T2` memory promotion and anticipatory query pump) is a documented **Release 2 roadmap stub** in [packages/mind/README.md](packages/mind/README.md), with zero unfinished code shipped in Release 1.
+
+---
+
+## Monorepo Layout
 
 ```text
 open/
@@ -101,38 +209,36 @@ open/
 ├── README.md
 ├── packages/
 │   ├── core/
-│   │   ├── schemas.py               # Pydantic v2 models: CandidateArtifact, ScarRecord, AntidoteRecord, RoutingAction, HandoffEvent
-│   │   ├── handoff_log.py           # Append-only hash-chained JSONL ledger + state replay
+│   │   ├── schemas.py               # Pydantic v2 contracts: CandidateArtifact, ScarRecord, AntidoteRecord, RoutingAction, HandoffEvent
+│   │   ├── handoff_log.py           # Append-only SHA-256 hash-chained JSONL ledger + replay_state
 │   │   ├── embeddings.py            # EmbeddingProvider protocol + OllamaEmbeddingAdapter
 │   │   └── calibrator.py            # Offline JSONL telemetry reader (empirical tau_0 & override rates)
 │   ├── scar_gate/
-│   │   ├── config.py                # 3-knob GateConfig + locked AdvancedConfig
-│   │   ├── math_core.py             # Pure-stdlib sharpened_sim, dual_clock_decay, deduplicate_scars, score_buckets
+│   │   ├── config.py                # 3-knob GateConfig + locked AdvancedConfig (pure stdlib)
+│   │   ├── math_core.py             # sharpened_sim, dual_clock_decay, deduplicate_scars, score_buckets (pure stdlib)
 │   │   ├── gate.py                  # ContextualGate (v1.3)
-│   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + JSONL re-index
+│   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + zero-amnesia JSONL re-index
 │   └── mind/
-│       └── README.md                # Release 2 roadmap stub: DIE v0.1 (T0/T1/T2 upserts + anticipatory query pump)
+│       └── README.md                # Release 2 roadmap stub: DIE v0.1 (T0/T1/T2 + anticipatory query pump)
 ├── benchmarks/
 │   ├── scar_stress_test.py          # Zero-dependency 9-case deterministic stress test
 │   └── calibrate_tau.py             # Local Ollama baseline cosine calibration on real code diffs
 └── tests/
     ├── test_math_core.py            # Decay, sharpening, deduplication, tie-breaker, authority-separation tests
-    ├── test_gate_routing.py         # All 9 adversarial cases end-to-end via ContextualGate
+    ├── test_gate_routing.py         # All 9 adversarial cases end-to-end via ContextualGate + calibrator
     └── test_store_reindex.py        # Ephemeral ChromaDB partition filtering + JSONL zero-amnesia re-index
+```
+
+### Verification Commands
+
+```bash
+python3 -S benchmarks/scar_stress_test.py   # 9/9 zero-dependency stdlib stress suite
+pytest                                      # 29 unit, routing, calibration, and ChromaDB re-index tests
+mypy && mypy benchmarks/ tests/             # Strict static typing across all 15 files
 ```
 
 ---
 
-## v1.3 Math & Invariants Summary
-
-- **Anisotropy sharpening (`sharpened_sim`):** Subtracts calibrated baseline floor $\tau_0$ and raises normalized similarity to $\gamma = 2.0$, eliminating false positives from dense embedding anisotropy.
-- **Dual-clock decay (`dual_clock_decay`):** Combines calendar elapsed days ($T_{1/2}$) and logical step count ($L_{1/2}$) so inactive repositories do not prematurely forget and high-churn repositories age appropriately. Critical scars (`severity >= 0.90`) retain a strict decay floor (`0.82`).
-- **Flood resistance (`deduplicate_scars`):** Deterministically clusters near-duplicate scars (cosine $\ge 0.92$) within each bucket with a logarithmic corroboration cap (`1.25x`), preventing duplicate-log flooding from forcing spurious blocks.
-- **Authority separation & bucket isolation (`score_buckets`):** Antidotes never cross-attenuate unrelated buckets, and lower-authority or unverified antidotes are rejected and logged rather than silently reducing scar pressure.
-- **Conservative tie-breaking:** Scores within `tie_breaker_margin` (`0.05`) below the blocking threshold route to `ESCALATE` rather than silently downgrading to `WARN` or `ALLOW`.
-
----
-
-## Credits
+## Authors
 
 Co-authored by **Jonathan-N-Turner** and **Antigravity**.
