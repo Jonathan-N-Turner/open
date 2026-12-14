@@ -335,3 +335,20 @@ def test_from_directory_auto_rebuilds_deleted_cache_and_formats_feedback(tmp_pat
     assert reopened.handoff_log is not None
     assert reopened.handoff_log.verify_integrity()
 
+    # Corrupt chroma.sqlite3 on disk and verify self-healing rebuild from JSONL.
+    reopened.close()
+    (gate_dir / "chroma_cache" / "chroma.sqlite3").write_bytes(b"corrupted-sqlite-header")
+    healed = ContextualGate.from_directory(
+        gate_dir,
+        embedding_provider=embedder,
+    )
+    third = healed.guard(
+        "Untrusted input passed to eval()\narbitrary_code_execution",
+        artifact_id="attempt_3",
+        namespace="harness_ns",
+        now=BASE_TIME,
+    )
+    assert third.action == RoutingAction.BLOCK
+    healed.close()
+
+

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -114,13 +115,24 @@ class ContextualGate:
 
         store: DerivedVectorStore | None = None
         if use_vector_store:
-            from scar_gate.store import DerivedVectorStore
+            from scar_gate.store import DerivedVectorStore, _clear_chroma_cache
 
-            store = DerivedVectorStore.from_path(root / "chroma_cache")
+            cache_dir = root / "chroma_cache"
             scars, antidotes = log.replay_state()
-            if (len(scars) > 0 and store.scars_prior_count != len(scars)) or (
-                len(antidotes) > 0 and store.knowledge_live_count < len(antidotes)
-            ):
+            try:
+                store = DerivedVectorStore.from_path(cache_dir)
+                needs_reindex = (len(scars) > 0 and store.scars_prior_count != len(scars)) or (
+                    len(antidotes) > 0 and store.knowledge_live_count < len(antidotes)
+                )
+            except Exception:
+                # Derived cache is corrupted or stale; wipe and rebuild deterministically.
+                _clear_chroma_cache()
+                if cache_dir.exists():
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                store = DerivedVectorStore.from_path(cache_dir)
+                needs_reindex = bool(scars or antidotes)
+
+            if needs_reindex:
                 store.reindex_from_handoff_log(
                     log,
                     embedding_provider=embedding_provider,
@@ -137,6 +149,11 @@ class ContextualGate:
             embedding_provider=embedding_provider,
             top_k=top_k,
         )
+
+    def close(self) -> None:
+        """Close the attached derived vector store handle, if any."""
+        if self._store is not None:
+            self._store.close()
 
     @property
     def config(self) -> GateConfig:

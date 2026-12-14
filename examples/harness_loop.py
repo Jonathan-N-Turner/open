@@ -219,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         assert outcome.executed and outcome.attempts == 2
 
         # Prove zero-amnesia recovery: delete the derived ChromaDB cache and reopen from directory.
+        gate.close()
         chroma_dir = workspace / "chroma_cache"
         shutil.rmtree(chroma_dir)
         reopened = ContextualGate.from_directory(

@@ -26,6 +26,20 @@ class ReindexStats:
     embeddings_computed: int
 
 
+def _clear_chroma_cache() -> None:
+    """Safely evict ChromaDB's process-wide SharedSystemClient registry if available."""
+    try:
+        import importlib
+
+        client_mod = importlib.import_module("chromadb.api.client")
+        shared_cls = getattr(client_mod, "SharedSystemClient", None)
+        clear_fn = getattr(shared_cls, "clear_system_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+    except Exception:
+        pass
+
+
 class DerivedVectorStore:
     """Disposable ChromaDB projection backed by two isolated collections.
 
@@ -45,8 +59,18 @@ class DerivedVectorStore:
     def from_path(cls, path: str | Path) -> DerivedVectorStore:
         """Create a persistent derived ChromaDB cache stored under ``path``."""
         resolved = Path(path)
+        sqlite_file = resolved / "chroma.sqlite3"
+        if not sqlite_file.exists():
+            # Avoid reusing a stale in-process Rust/SQLite handle after cache deletion.
+            _clear_chroma_cache()
         resolved.mkdir(parents=True, exist_ok=True)
         return cls(client=chromadb.PersistentClient(path=str(resolved)))
+
+    def close(self) -> None:
+        """Close the underlying ChromaDB client handle when supported."""
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     def _ensure_collections(self) -> None:
         self._knowledge_live = self._client.get_or_create_collection(
