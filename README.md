@@ -1,12 +1,45 @@
 # `open`
 
-**Negative-Space Memory & Dyadic Boundary Architecture for AI Agents (v1.3)**
+[![CI](https://github.com/Jonathan-N-Turner/open/actions/workflows/ci.yml/badge.svg)](https://github.com/Jonathan-N-Turner/open/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
+![Typing: mypy strict](https://img.shields.io/badge/mypy-strict-brightgreen)
 
-Standard agent memory only stores *what worked*.
+**Stop AI agents from repeating past mistakes — deterministically, with zero LLM calls at gate time.**
 
-When an agent ships a broken pattern—string-interpolated SQL, a table-locking migration, a leaked credential—dropping the postmortem into a normal RAG index does not stop the agent from repeating the exact same mistake next week. Worse, if an agent can write its own "fixed it" note into the same flat memory store, low-trust heuristics quietly override hard engineering rules.
+`open` is a lightweight Python boundary gate (`scar_gate` v1.3 + `core`) you place in front of an AI agent's diffs, shell commands, or tool calls. Instead of hoping an agent remembers a 400-line system prompt, `open` checks each proposed action against past failure boundaries (**Scars**) and verified fixes (**Antidotes**), returning a deterministic routing verdict (`ALLOW`, `WARN`, `ESCALATE`, or `BLOCK`) plus a tamper-evident JSONL audit log.
 
-**`open`** gives agent pipelines a deterministic pre-execution boundary built on two primitives:
+---
+
+## Why This Exists (vs. System Prompts, Plain RAG, or LLM Judges)
+
+| Approach | What Goes Wrong in Production | How `open` v1.3 Solves It |
+| :--- | :--- | :--- |
+| **Long system prompt / rules file** | Compliance drops as context grows; no structured audit log; agent can rationalize past rules | Failure boundaries live outside the prompt and only trigger when similarity exceeds calibrated noise floor `tau_0` |
+| **Plain positive-only RAG** | Stores fixes, not failure boundaries; dense embedding anisotropy triggers false alarms; wiping ChromaDB causes amnesia | Pairs `scars_prior` + `knowledge_live`, applies `sharpened_sim`, and auto-rebuilds ChromaDB from append-only `handoff.jsonl` |
+| **LLM-as-a-judge guardrail** | Slow, costly per step, non-deterministic, and vulnerable to prompt injection | Pure deterministic math (`math_core` is 100% Python stdlib); zero LLM calls during routing or calibration |
+| **Flat agent self-memory** | Agent logs its own "fixed it" note and silently bypasses a security rule | **Authority separation**: `heuristic` claims cannot attenuate `peer_reviewed` or `policy` boundaries |
+
+---
+
+## What to Do First (If You Just Found This Repo)
+
+1. **Test the math in 10 seconds (zero dependencies):**
+   ```bash
+   python3 -S benchmarks/scar_stress_test.py
+   ```
+   Proves all 9 adversarial boundary scenarios (noise-floor rejection, self-attestation spoofing, scar flooding, dual-clock decay, critical policy floor, cross-bucket isolation, tie-breaking) using only Python 3.10+ stdlib.
+2. **Watch a full agent harness loop in 30 seconds:**
+   ```bash
+   pip install -e .
+   python3 examples/harness_loop.py
+   ```
+   Watches a mock agent propose unsafe SQL -> get `BLOCK`ed with structured corrective feedback -> revise to parameterized SQL -> pass `ALLOW` -> survive a deleted ChromaDB folder with zero amnesia -> verify the SHA-256 audit log.
+3. **Wire it into your own agent or CI pipeline (5 minutes):**
+   Point [`ContextualGate.from_directory(".open_gate", ...)`](#plug-and-play-harness-integration) at local Ollama (`nomic-embed-text` or `qwen3-embedding`), calibrate `tau_0` on your repo (`benchmarks/calibrate_tau.py`), record 3–5 real past bugs/rules as `ScarRecord`s, and call `gate.guard(proposal)` before executing actions.
+
+---
+
+## Architecture: Negative-Space Memory & Dyadic Boundary
 
 1. **Negative-Space Memory:** Track explicit failure boundaries (`ScarRecord`s in `scars_prior`) alongside verified mitigations (`AntidoteRecord`s in `knowledge_live`).
 2. **Dyadic Boundary Architecture:** Enforce two hard separations:
@@ -28,9 +61,7 @@ flowchart LR
 
 ---
 
-## See It Work in 10 Seconds (Zero Dependencies)
-
-No `pip install`, no database, and no local model server required. Run the 9-case adversarial stress test directly against the pure-stdlib production `math_core`:
+## Live Output: 9-Case Zero-Dependency Stress Test
 
 ```bash
 python3 -S benchmarks/scar_stress_test.py
