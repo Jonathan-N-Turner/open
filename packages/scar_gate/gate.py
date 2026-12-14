@@ -13,6 +13,7 @@ from core.embeddings import EmbeddingProvider
 from core.handoff_log import HandoffLog
 from core.schemas import (
     AntidoteRecord,
+    AuthorityTier,
     BucketBreakdown,
     CandidateArtifact,
     HandoffEvent,
@@ -63,6 +64,9 @@ class ContextualGate:
         store: DerivedVectorStore | None = None,
         embedding_provider: EmbeddingProvider | None = None,
         top_k: int = 25,
+        max_write_authority: AuthorityTier | None = AuthorityTier.POLICY,
+        allow_antidote_writes: bool = True,
+        recover_partial_tail: bool = True,
     ) -> None:
         if top_k <= 0:
             raise ValueError("top_k must be > 0")
@@ -80,13 +84,26 @@ class ContextualGate:
         self._store = store
         self._embedder = embedding_provider
         self._top_k = top_k
+        self._max_write_authority = max_write_authority
+        self._allow_antidote_writes = allow_antidote_writes
 
         self._scars: dict[str, ScarRecord] = {}
         self._antidotes: dict[str, AntidoteRecord] = {}
+        self._retired_scar_ids: set[str] = set()
+        self._retired_antidote_ids: set[str] = set()
         if self._log is not None:
+            if recover_partial_tail:
+                self._log.recover_partial_tail()
             scars, antidotes = self._log.replay_state()
             self._scars.update(scars)
             self._antidotes.update(antidotes)
+            for ev in self._log.iter_events():
+                if ev.event_type == "scar_retired" and ev.target_id is not None:
+                    if ev.target_id not in self._scars:
+                        self._retired_scar_ids.add(ev.target_id)
+                elif ev.event_type == "antidote_retired" and ev.target_id is not None:
+                    if ev.target_id not in self._antidotes:
+                        self._retired_antidote_ids.add(ev.target_id)
 
     @classmethod
     def from_directory(
@@ -100,37 +117,48 @@ class ContextualGate:
         embedding_provider: EmbeddingProvider | None = None,
         use_vector_store: bool = True,
         top_k: int = 25,
+        max_write_authority: AuthorityTier | None = AuthorityTier.POLICY,
+        allow_antidote_writes: bool = True,
+        hmac_key: bytes | None = None,
+        fsync: bool = True,
+        recover_partial_tail: bool = True,
     ) -> ContextualGate:
         """Plug-and-play constructor backed by a single workspace directory.
 
         Stores the authoritative append-only ledger at ``<directory>/handoff.jsonl``
         and (when ``use_vector_store=True``) a disposable ChromaDB cache at
-        ``<directory>/chroma_cache``. If the derived cache is missing or out of
-        sync with the JSONL ledger on startup, it is rebuilt automatically with
-        zero amnesia.
+        ``<directory>/chroma_cache``. Compares the cache's recorded
+        ``(event_count, head_hash)`` against ``handoff.jsonl`` on startup and
+        rebuilds deterministically if the cache is missing, stale, or corrupted.
         """
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
-        log = HandoffLog(root / "handoff.jsonl")
+        log = HandoffLog(root / "handoff.jsonl", fsync=fsync, hmac_key=hmac_key)
+        if recover_partial_tail:
+            log.recover_partial_tail()
 
         store: DerivedVectorStore | None = None
         if use_vector_store:
             from scar_gate.store import DerivedVectorStore, _clear_chroma_cache
 
             cache_dir = root / "chroma_cache"
+            expected_sync = log.head_state()
             scars, antidotes = log.replay_state()
             try:
                 store = DerivedVectorStore.from_path(cache_dir)
-                needs_reindex = (len(scars) > 0 and store.scars_prior_count != len(scars)) or (
-                    len(antidotes) > 0 and store.knowledge_live_count < len(antidotes)
+                recorded_sync = store.read_sync_state()
+                count_mismatch = (
+                    store.scars_prior_count != len(scars)
+                    or store.knowledge_live_count < len(antidotes)
                 )
+                needs_reindex = (recorded_sync != expected_sync) or count_mismatch
             except Exception:
                 # Derived cache is corrupted or stale; wipe and rebuild deterministically.
                 _clear_chroma_cache()
                 if cache_dir.exists():
                     shutil.rmtree(cache_dir, ignore_errors=True)
                 store = DerivedVectorStore.from_path(cache_dir)
-                needs_reindex = bool(scars or antidotes)
+                needs_reindex = True
 
             if needs_reindex:
                 store.reindex_from_handoff_log(
@@ -148,6 +176,33 @@ class ContextualGate:
             store=store,
             embedding_provider=embedding_provider,
             top_k=top_k,
+            max_write_authority=max_write_authority,
+            allow_antidote_writes=allow_antidote_writes,
+            recover_partial_tail=False,
+        )
+
+    def as_agent_view(
+        self,
+        *,
+        allow_heuristic_scars: bool = False,
+    ) -> ContextualGate:
+        """Return a restricted capability view safe to pass into an untrusted agent harness.
+
+        An agent view can call ``evaluate()``, ``guard()``, ``format_feedback()``,
+        and ``explain()``, but CANNOT record antidotes, retire scars, record human
+        overrides, or declare authority above ``HEURISTIC``.
+        """
+        ceiling = AuthorityTier.HEURISTIC if allow_heuristic_scars else None
+        return ContextualGate(
+            config=self._config,
+            advanced=self._advanced,
+            handoff_log=self._log,
+            store=self._store,
+            embedding_provider=self._embedder,
+            top_k=self._top_k,
+            max_write_authority=ceiling,
+            allow_antidote_writes=False,
+            recover_partial_tail=False,
         )
 
     def close(self) -> None:
@@ -175,6 +230,27 @@ class ContextualGate:
         """Attached derived ChromaDB vector cache, if configured."""
         return self._store
 
+    @property
+    def max_write_authority(self) -> AuthorityTier | None:
+        """Maximum authority tier this gate instance is permitted to write."""
+        return self._max_write_authority
+
+    def _sync_store_head(self) -> None:
+        if self._store is not None and self._log is not None:
+            count, head_hash = self._log.head_state()
+            self._store.write_sync_state(count, head_hash)
+
+    def _require_write_authority(self, required: AuthorityTier, operation: str) -> None:
+        if self._max_write_authority is None:
+            raise PermissionError(
+                f"Read-only gate view cannot perform '{operation}' (requires {required.value})."
+            )
+        if required.rank > self._max_write_authority.rank:
+            raise PermissionError(
+                f"Writer authority ceiling '{self._max_write_authority.value}' "
+                f"cannot perform '{operation}' at authority '{required.value}'."
+            )
+
     def _resolve_embedding(self, text: str, existing: list[float] | None) -> list[float]:
         if existing is not None and len(existing) > 0:
             return existing
@@ -185,7 +261,18 @@ class ContextualGate:
         return self._embedder.embed(text)
 
     def record_scar(self, scar: ScarRecord) -> ScarRecord:
-        """Persist a new negative-space scar to the log (source of truth) and cache."""
+        """Persist a new negative-space scar to the log (source of truth) and cache.
+
+        Enforces writer authority ceiling and immutable ``scar_id`` (re-recording
+        an existing ID is rejected; use :meth:`retire_scar` for explicit retirement).
+        """
+        self._require_write_authority(scar.authority, f"record_scar({scar.scar_id})")
+        if scar.scar_id in self._scars or scar.scar_id in self._retired_scar_ids:
+            raise ValueError(
+                f"Scar '{scar.scar_id}' already exists or was retired. "
+                "IDs are immutable; use a new scar_id or retire_scar() explicitly."
+            )
+
         vec = self._resolve_embedding(f"{scar.summary}\n{scar.failure_mode}", scar.embedding)
         hydrated = scar.model_copy(update={"embedding": vec}) if scar.embedding is None else scar
 
@@ -200,10 +287,63 @@ class ContextualGate:
         self._scars[hydrated.scar_id] = hydrated
         if self._store is not None:
             self._store.upsert_scar(hydrated)
+            self._sync_store_head()
         return hydrated
 
+    def retire_scar(
+        self,
+        scar_id: str,
+        *,
+        authority: AuthorityTier,
+        reason: str,
+    ) -> HandoffEvent:
+        """Explicitly retire an active scar via an authority-gated tombstone event."""
+        existing = self._scars.get(scar_id)
+        if existing is None:
+            raise KeyError(f"Active scar '{scar_id}' not found.")
+        self._require_write_authority(authority, f"retire_scar({scar_id})")
+        if authority.rank < existing.authority.rank:
+            raise PermissionError(
+                f"Authority '{authority.value}' cannot retire scar '{scar_id}' "
+                f"owned by higher authority '{existing.authority.value}'."
+            )
+        event = HandoffEvent(
+            event_type="scar_retired",
+            namespace=existing.namespace,
+            target_id=scar_id,
+            retirement_authority=authority,
+            retirement_reason=reason,
+        )
+        sealed = self._log.append(event) if self._log is not None else event
+        del self._scars[scar_id]
+        self._retired_scar_ids.add(scar_id)
+        if self._store is not None:
+            self._store.delete_scar(scar_id)
+            self._sync_store_head()
+        return sealed
+
     def record_antidote(self, antidote: AntidoteRecord) -> AntidoteRecord:
-        """Persist a mitigation antidote to the log (source of truth) and cache."""
+        """Persist a mitigation antidote to the log (source of truth) and cache.
+
+        Enforces ``allow_antidote_writes``, writer authority ceiling, and
+        immutable ``antidote_id``.
+        """
+        if not self._allow_antidote_writes:
+            raise PermissionError(
+                f"This gate view is not permitted to record antidotes ('{antidote.antidote_id}')."
+            )
+        self._require_write_authority(
+            antidote.authority, f"record_antidote({antidote.antidote_id})"
+        )
+        if (
+            antidote.antidote_id in self._antidotes
+            or antidote.antidote_id in self._retired_antidote_ids
+        ):
+            raise ValueError(
+                f"Antidote '{antidote.antidote_id}' already exists or was retired. "
+                "IDs are immutable; use a new antidote_id or retire_antidote() explicitly."
+            )
+
         vec = self._resolve_embedding(
             f"{antidote.summary}\n{antidote.mitigation}", antidote.embedding
         )
@@ -224,7 +364,44 @@ class ContextualGate:
         self._antidotes[hydrated.antidote_id] = hydrated
         if self._store is not None:
             self._store.upsert_antidote(hydrated)
+            self._sync_store_head()
         return hydrated
+
+    def retire_antidote(
+        self,
+        antidote_id: str,
+        *,
+        authority: AuthorityTier,
+        reason: str,
+    ) -> HandoffEvent:
+        """Explicitly retire an active antidote via an authority-gated tombstone event."""
+        existing = self._antidotes.get(antidote_id)
+        if existing is None:
+            raise KeyError(f"Active antidote '{antidote_id}' not found.")
+        if not self._allow_antidote_writes:
+            raise PermissionError(
+                f"This gate view is not permitted to retire antidotes ('{antidote_id}')."
+            )
+        self._require_write_authority(authority, f"retire_antidote({antidote_id})")
+        if authority.rank < existing.authority.rank:
+            raise PermissionError(
+                f"Authority '{authority.value}' cannot retire antidote '{antidote_id}' "
+                f"owned by higher authority '{existing.authority.value}'."
+            )
+        event = HandoffEvent(
+            event_type="antidote_retired",
+            namespace=existing.namespace,
+            target_id=antidote_id,
+            retirement_authority=authority,
+            retirement_reason=reason,
+        )
+        sealed = self._log.append(event) if self._log is not None else event
+        del self._antidotes[antidote_id]
+        self._retired_antidote_ids.add(antidote_id)
+        if self._store is not None:
+            self._store.delete_antidote(antidote_id)
+            self._sync_store_head()
+        return sealed
 
     def record_override(
         self,
@@ -236,6 +413,9 @@ class ContextualGate:
         original_action: RoutingAction | None = None,
     ) -> HandoffEvent:
         """Record an explicit human override for offline calibration telemetry."""
+        self._require_write_authority(
+            AuthorityTier.PEER_REVIEWED, f"record_override({artifact_id})"
+        )
         event = HandoffEvent(
             event_type="human_override",
             namespace=namespace,
@@ -245,7 +425,9 @@ class ContextualGate:
             override_reason=reason,
         )
         if self._log is not None:
-            return self._log.append(event)
+            sealed = self._log.append(event)
+            self._sync_store_head()
+            return sealed
         return event
 
     def evaluate(
@@ -369,7 +551,9 @@ class ContextualGate:
             },
         )
         if self._log is not None:
-            return self._log.append(event)
+            sealed = self._log.append(event)
+            self._sync_store_head()
+            return sealed
         return event
 
     def guard(

@@ -5,9 +5,9 @@
 ![Typing: mypy strict](https://img.shields.io/badge/mypy-strict-brightgreen)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Stop AI agents from repeating past mistakes — deterministically, with zero LLM calls at gate time.**
+**Stop AI agents from repeating past mistakes — deterministic scoring given `(candidate, log_state, time, step)`, with zero LLM calls at gate time.**
 
-`open` is a lightweight Python boundary gate (`scar_gate` v1.3 + `core`) you place in front of an AI agent's action plans, diffs, or tool calls. Instead of hoping an agent remembers a 400-line system prompt (or trusting an agent not to talk itself past a rule), `open` checks each proposed action against past failure boundaries (**Scars**) and verified fixes (**Antidotes**), returning a deterministic routing verdict (`ALLOW`, `WARN`, `ESCALATE`, or `BLOCK`), a plain-English explanation (`gate.explain(event)`), and a tamper-evident JSONL audit log.
+`open` is a lightweight Python boundary gate (`scar_gate` v1.3 + `core`) you place in front of an AI agent's action plans, diffs, or tool calls. Instead of hoping an agent remembers a 400-line system prompt (or trusting an agent not to talk itself past a rule), `open` checks each proposed action against past failure boundaries (**Scars**) and verified fixes (**Antidotes**), returning a routing verdict (`ALLOW`, `WARN`, `ESCALATE`, or `BLOCK`), a plain-English explanation (`gate.explain(event)`), and a locked, hash-chained (optionally HMAC-keyed) JSONL audit log.
 
 ---
 
@@ -16,9 +16,9 @@
 | Approach | What Goes Wrong in Production | How `open` v1.3 Solves It |
 | :--- | :--- | :--- |
 | **Long system prompt / rules file** | Compliance drops as context grows; no structured audit log; agent can rationalize past rules | Failure boundaries live outside the prompt and only trigger when similarity exceeds calibrated noise floor `tau_0` |
-| **Plain positive-only RAG** | Stores fixes, not failure boundaries; dense embedding anisotropy triggers false alarms; wiping ChromaDB causes amnesia | Pairs `scars_prior` + `knowledge_live`, applies `sharpened_sim`, and auto-rebuilds ChromaDB from append-only `handoff.jsonl` |
-| **LLM-as-a-judge guardrail** | Slow, costly per step, non-deterministic, and vulnerable to prompt injection | Pure deterministic math (`math_core` is 100% Python stdlib); zero LLM calls during routing or calibration |
-| **Flat agent self-memory** | Agent logs its own "fixed it" note and silently bypasses a security rule | **Authority separation**: `heuristic` claims cannot attenuate `peer_reviewed` or `policy` boundaries |
+| **Plain positive-only RAG** | Stores fixes, not failure boundaries; dense embedding anisotropy triggers false alarms; wiping ChromaDB causes amnesia | Pairs `scars_prior` + `knowledge_live`, applies `sharpened_sim`, and auto-rebuilds ChromaDB from `handoff.jsonl` using exact head-hash sync |
+| **LLM-as-a-judge guardrail** | Slow, costly per step, non-deterministic, and vulnerable to prompt injection | Pure math (`math_core` is 100% Python stdlib); zero LLM calls during routing or calibration |
+| **Flat agent self-memory** | Agent logs its own "fixed it" note or overwrites old rules to bypass security | **Writer capability ceiling (`as_agent_view()`), immutable scar IDs, and authority separation**: agents cannot declare `POLICY`, overwrite scars, or clear higher-tier boundaries |
 
 ---
 
@@ -190,28 +190,32 @@ assert log.verify_integrity()
 
 ## Plug-and-Play Harness Integration
 
-Drop `scar_gate` into any agent loop, CI check, or tool wrapper in 10 lines using [`ContextualGate.from_directory()`](packages/scar_gate/gate.py). It manages `handoff.jsonl` + the disposable ChromaDB cache automatically—and self-heals from JSONL on startup if the cache directory is ever wiped or corrupted:
+Drop `scar_gate` into any agent loop, CI check, or tool wrapper using [`ContextualGate.from_directory()`](packages/scar_gate/gate.py), and pass the restricted **`gate.as_agent_view()`** into untrusted agent code so the agent can evaluate proposals but can never record `POLICY` antidotes, overwrite scars, or self-approve overrides:
 
 ```python
 from core.embeddings import LocalOnnxEmbeddingAdapter  # Zero server; or OllamaEmbeddingAdapter("nomic-embed-text")
 from scar_gate import ContextualGate, RoutingAction
 
 embedder = LocalOnnxEmbeddingAdapter()
-gate = ContextualGate.from_directory(
+admin_gate = ContextualGate.from_directory(
     ".open_gate",
     tau_0=embedder.recommended_tau_0,   # 0.15 for MiniLM; calibrate for Ollama models
     embedding_provider=embedder,
-    use_vector_store=True,              # Set False for <500 scars to skip ChromaDB altogether
+    use_vector_store=True,              # Set False for <500 scars (exhaustive scoring, zero ChromaDB)
+    hmac_key=host_signing_key,          # Optional host-only HMAC key for tamper-evident verification
 )
 
-event = gate.guard(proposed_plan, namespace="payments_api", logical_step=step)
-print(gate.explain(event))              # Plain-English narrative for logs or human reviewers
+# Pass a restricted capability view to untrusted agent code:
+agent_gate = admin_gate.as_agent_view(allow_heuristic_scars=False)
+
+event = agent_gate.guard(proposed_plan, namespace="payments_api", logical_step=step)
+print(agent_gate.explain(event))        # Plain-English narrative for logs or human reviewers
 
 if event.action == RoutingAction.BLOCK:
-    retry_prompt = gate.format_feedback(event)  # Structured scar + verified mitigation guidance
+    retry_prompt = agent_gate.format_feedback(event)
 elif event.action == RoutingAction.ESCALATE:
-    approved = request_human_review(proposed_plan, gate.explain(event))
-    gate.record_override(
+    approved = request_human_review(proposed_plan, agent_gate.explain(event))
+    admin_gate.record_override(
         artifact_id=event.artifact_id or "plan",
         override_action=RoutingAction.ALLOW if approved else RoutingAction.BLOCK,
         original_action=event.action,
@@ -230,9 +234,9 @@ python3 examples/unpack_boundaries.py --local-onnx
 
 ---
 
-## Only 3 Public Knobs (Plus Offline Calibration)
+## 3 Public Knobs (Plus 13 Locked Invariants & Offline Calibration)
 
-Most guardrails fail in practice because operators drift across a dozen poorly understood thresholds. `ContextualGate` exposes **3 public knobs** and locks internal math invariants inside `AdvancedConfig`:
+`ContextualGate` exposes **3 public knobs** in `GateConfig` and isolates 13 internal invariants inside a frozen `AdvancedConfig` dataclass so operators don't drift across dozens of ad-hoc settings:
 
 | Knob | Default | What It Controls |
 | :--- | :---: | :--- |
@@ -259,13 +263,17 @@ print(report.empirical_tau_0, report.override_rate, report.recommended_sensitivi
 
 ---
 
-## When to Use `open` (and When to Use a Linter Instead)
+## When to Use `open` (Security Model & Honest Limits)
 
 Clear expectations save everyone time:
 
 - **Where `open` shines:** **Operational, architectural, and plan-level negative-space memory**—preventing autonomous agents from repeating known institutional mistakes (destructive prod migrations, non-idempotent payment retries, un-drained deploys, auth bypasses) while blocking them from self-approving past `peer_reviewed` or `policy` rules.
-- **Where static tools win:** Raw syntactic/structural checks (secret regexes, AST patterns, Semgrep rules, type checkers) should remain deterministic linters—embeddings naturally see similar vocabulary in vulnerable vs. fixed raw syntax. Use `open` *alongside* linters and sandboxes, not instead of them.
-- **Right-sizing storage:** If you only maintain a handful to a few hundred scars, pass `use_vector_store=False` to skip ChromaDB and run purely in-memory backed by append-only `handoff.jsonl`. Turn on ChromaDB when scaling to large multi-namespace boundary histories.
+- **Similarity & paraphrase limits:** Embedding similarity is probabilistic—heavily paraphrased plans can score lower than exact recurrences. Tune `tau_0`/`sensitivity` against real telemetry and always pair `open` with deterministic linters, AST checks, DB permissions, and sandboxes for hard syntactic or security boundaries.
+- **Writer boundary & log integrity:**
+  - Use `admin_gate.as_agent_view()` when exposing a gate to untrusted agent code so authority tiers are enforced by writer capability rather than self-declaration.
+  - Scar and antidote IDs are immutable (first-write-wins); retiring a boundary requires an explicit authority-gated tombstone via `retire_scar()` / `retire_antidote()`.
+  - Unkeyed SHA-256 detects accidental corruption and single-line edits; for tamper-evidence against full-file rewrite or truncation by a local writer, supply a host-only `hmac_key` and verify against an externally anchored `(event_count, head_hash)` via `log.verify_integrity(expected_head_hash=..., min_event_count=...)`.
+- **Right-sizing storage & `top_k`:** ChromaDB mode retrieves the nearest `top_k` (default `25`) candidates per query and syncs against the log's exact `(event_count, head_hash)`. For small-to-medium scar sets (<500 boundaries), pass `use_vector_store=False` to score 100% of scars exhaustively in-memory backed directly by `handoff.jsonl`.
 - **Embedding choices:**
   - `LocalOnnxEmbeddingAdapter()` — zero-server local CPU semantic embeddings (`all-MiniLM-L6-v2`, reuses ChromaDB's ONNX runtime).
   - `OllamaEmbeddingAdapter("nomic-embed-text" | "qwen3-embedding")` — local Ollama server for code-focused embeddings.
@@ -288,14 +296,14 @@ open/
 ├── packages/
 │   ├── core/
 │   │   ├── schemas.py               # Pydantic v2 contracts: CandidateArtifact, ScarRecord, AntidoteRecord, RoutingAction, HandoffEvent
-│   │   ├── handoff_log.py           # Append-only SHA-256 hash-chained JSONL ledger + replay_state
+│   │   ├── handoff_log.py           # File-locked SHA-256/HMAC JSONL ledger, partial-tail recovery & immutable replay_state
 │   │   ├── embeddings.py            # EmbeddingProvider, LocalOnnxEmbeddingAdapter, OllamaEmbeddingAdapter
 │   │   └── calibrator.py            # Offline JSONL telemetry reader (empirical tau_0 & override rates)
 │   ├── scar_gate/
-│   │   ├── config.py                # 3-knob GateConfig + locked AdvancedConfig (pure stdlib)
+│   │   ├── config.py                # 3-knob GateConfig + 13 locked AdvancedConfig invariants (pure stdlib)
 │   │   ├── math_core.py             # sharpened_sim, dual_clock_decay, deduplicate_scars, score_buckets (pure stdlib)
-│   │   ├── gate.py                  # ContextualGate (v1.3): from_directory, guard, evaluate, format_feedback, explain
-│   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + zero-amnesia JSONL re-index
+│   │   ├── gate.py                  # ContextualGate (v1.3): from_directory, as_agent_view, retire_*, guard, format_feedback, explain
+│   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + head-hash synced JSONL re-index
 │   └── mind/
 │       └── README.md                # Release 2 roadmap stub: DIE v0.1 (T0/T1/T2 + anticipatory query pump)
 ├── examples/
@@ -307,15 +315,16 @@ open/
 └── tests/
     ├── test_math_core.py            # Decay, sharpening, deduplication, tie-breaker, authority-separation tests
     ├── test_gate_routing.py         # All 9 adversarial cases, explain(), LocalOnnxEmbeddingAdapter & calibrator tests
-    └── test_store_reindex.py        # Ephemeral ChromaDB partition filtering + JSONL zero-amnesia & corruption recovery
+    ├── test_store_reindex.py        # Ephemeral ChromaDB partition filtering + JSONL zero-amnesia & corruption recovery
+    └── test_hardening_regressions.py # Writer ceilings, immutable IDs/tombstones, HMAC anchoring, concurrent writers, stale cache
 ```
 
 ### Verification Commands
 
 ```bash
 python3 -S benchmarks/scar_stress_test.py   # 9/9 zero-dependency stdlib stress suite
-pytest                                      # 32 unit, routing, explain, calibration & ChromaDB recovery tests
-mypy && mypy benchmarks/ tests/ examples/   # Strict static typing across all 17 Python files
+pytest                                      # 38 unit, routing, concurrency, security & ChromaDB recovery tests
+mypy && mypy benchmarks/ tests/ examples/   # Strict static typing across all 18 Python files
 python3 examples/harness_loop.py            # End-to-end plug-and-play harness walkthrough
 python3 examples/unpack_boundaries.py       # Authority, decay & bucket isolation with gate.explain()
 ```
