@@ -1,0 +1,58 @@
+name: Core Boundary Guard
+
+on:
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  classify-and-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify PR zone (Open Unpacking vs. Protected Core)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          CORE_HITS=$(echo "$CHANGED" | grep -E '^(packages/core/|packages/scar_gate/|pyproject\.toml|\.github/)' || true)
+
+          echo "### PR Zone Classification" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$CORE_HITS" ]; then
+            echo "**Zone:** Protected Core (requires \`@Jonathan-N-Turner\` CODEOWNERS approval + all CI checks)" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Core files modified:" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            echo "$CORE_HITS" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Zone:** Open Unpacking / Extension (examples, benchmarks, or docs only — core untouched)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify pure-stdlib invariant on math_core and config
+        run: |
+          python3 -S -c "
+          import sys
+          sys.path.insert(0, 'packages')
+          import scar_gate.config
+          import scar_gate.math_core
+          print('Pure-stdlib core invariant: PASS')
+          "
+          python3 -S benchmarks/scar_stress_test.py
+
+      - name: Verify packages/mind remains roadmap stub only (Release 1 invariant)
+        run: |
+          NON_README=$(find packages/mind -type f ! -name 'README.md')
+          if [ -n "$NON_README" ]; then
+            echo "ERROR: packages/mind must remain a roadmap stub in Release 1. Found: $NON_README"
+            exit 1
+          fi
+          echo "packages/mind stub invariant: PASS"

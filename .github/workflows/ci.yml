@@ -5,6 +5,10 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  schedule:
+    # Daily health check at 16:00 UTC (8:00 AM PST / 9:00 AM PDT)
+    - cron: "0 16 * * *"
+  workflow_dispatch:
 
 jobs:
   verify:
