@@ -63,7 +63,13 @@ class CandidateArtifact(BaseModel):
     content: str = Field(..., min_length=1)
     embedding: list[float] | None = None
     namespace: str = Field(default="default", min_length=1)
-    bucket_hints: list[str] = Field(default_factory=list)
+    bucket_hints: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Advisory bucket labels for downstream telemetry and Release 2 query "
+            "pre-fetching. Never restricts or bypasses scar evaluation."
+        ),
+    )
     logical_step: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=_utc_now)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -124,7 +130,9 @@ class BucketBreakdown(BaseModel):
 
 EventType = Literal[
     "scar_recorded",
+    "scar_retired",
     "antidote_recorded",
+    "antidote_retired",
     "gate_decision",
     "human_override",
 ]
@@ -147,6 +155,9 @@ class HandoffEvent(BaseModel):
     bucket_breakdowns: list[BucketBreakdown] = Field(default_factory=list)
     scar: ScarRecord | None = None
     antidote: AntidoteRecord | None = None
+    target_id: str | None = None
+    retirement_authority: AuthorityTier | None = None
+    retirement_reason: str | None = None
     original_action: RoutingAction | None = None
     override_action: RoutingAction | None = None
     override_reason: str | None = None

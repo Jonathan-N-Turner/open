@@ -51,8 +51,16 @@ class DerivedVectorStore:
     collections deterministically from the append-only :class:`HandoffLog`.
     """
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        client: Any | None = None,
+        *,
+        sync_state_path: str | Path | None = None,
+    ) -> None:
         self._client: Any = client if client is not None else chromadb.EphemeralClient()
+        self._sync_state_path: Path | None = (
+            Path(sync_state_path) if sync_state_path is not None else None
+        )
         self._ensure_collections()
 
     @classmethod
@@ -64,7 +72,54 @@ class DerivedVectorStore:
             # Avoid reusing a stale in-process Rust/SQLite handle after cache deletion.
             _clear_chroma_cache()
         resolved.mkdir(parents=True, exist_ok=True)
-        return cls(client=chromadb.PersistentClient(path=str(resolved)))
+        return cls(
+            client=chromadb.PersistentClient(path=str(resolved)),
+            sync_state_path=resolved / ".sync_state.json",
+        )
+
+    def read_sync_state(self) -> tuple[int, str | None] | None:
+        """Read the ``(event_count, head_hash)`` last synced from ``HandoffLog``."""
+        if self._sync_state_path is None or not self._sync_state_path.exists():
+            return None
+        try:
+            import json
+
+            data = json.loads(self._sync_state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            count = int(data["event_count"])
+            head_hash = data.get("head_hash")
+            return count, (str(head_hash) if head_hash is not None else None)
+        except Exception:
+            return None
+
+    def write_sync_state(self, event_count: int, head_hash: str | None) -> None:
+        """Persist the latest ``(event_count, head_hash)`` synced to this cache."""
+        if self._sync_state_path is None:
+            return
+        import json
+
+        self._sync_state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._sync_state_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps({"event_count": event_count, "head_hash": head_hash}),
+            encoding="utf-8",
+        )
+        tmp_path.replace(self._sync_state_path)
+
+    def delete_scar(self, scar_id: str) -> None:
+        """Remove a retired scar from ``scars_prior``."""
+        try:
+            self._scars_prior.delete(ids=[scar_id])
+        except Exception:
+            pass
+
+    def delete_antidote(self, antidote_id: str) -> None:
+        """Remove a retired antidote from ``knowledge_live``."""
+        try:
+            self._knowledge_live.delete(ids=[antidote_id])
+        except Exception:
+            pass
 
     def close(self) -> None:
         """Close the underlying ChromaDB client handle when supported."""
@@ -254,6 +309,11 @@ class DerivedVectorStore:
                 self._client.delete_collection(name=name)
             except Exception:
                 pass
+        if self._sync_state_path is not None and self._sync_state_path.exists():
+            try:
+                self._sync_state_path.unlink()
+            except OSError:
+                pass
         self._ensure_collections()
 
     def reindex_from_handoff_log(
@@ -296,6 +356,10 @@ class DerivedVectorStore:
                 target_anti = target_anti.model_copy(update={"embedding": vec})
                 computed += 1
             self.upsert_antidote(target_anti)
+
+        if namespace is None:
+            event_count, head_hash = log.head_state()
+            self.write_sync_state(event_count, head_hash)
 
         return ReindexStats(
             scars_indexed=len(scars),
