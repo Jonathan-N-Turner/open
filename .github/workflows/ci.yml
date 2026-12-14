@@ -39,5 +39,7 @@ jobs:
           mypy
           mypy benchmarks/ tests/ examples/
 
-      - name: Run plug-and-play harness example
-        run: python examples/harness_loop.py
+      - name: Run plug-and-play examples
+        run: |
+          python examples/harness_loop.py
+          python examples/unpack_boundaries.py
