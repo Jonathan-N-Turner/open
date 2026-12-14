@@ -252,6 +252,7 @@ class TestTieBreakerAndAuthoritySeparation:
         assert ev_cleared.action == "allow"
 
     def test_cosine_similarity_handles_zero_and_mismatch(self) -> None:
+        assert cosine_similarity([], []) == 0.0
         assert cosine_similarity([0.0, 0.0], [1.0, 0.0]) == 0.0
         assert math.isclose(cosine_similarity([1.0, 0.0], [1.0, 0.0]), 1.0)
         with pytest.raises(ValueError):

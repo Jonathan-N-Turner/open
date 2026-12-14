@@ -45,7 +45,7 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     """
     if len(a) != len(b):
         raise ValueError(f"Vector dimension mismatch: {len(a)} != {len(b)}")
-    if not a:
+    if len(a) == 0:
         return 0.0
     dot = 0.0
     norm_a = 0.0

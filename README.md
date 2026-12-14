@@ -3,10 +3,11 @@
 [![CI](https://github.com/Jonathan-N-Turner/open/actions/workflows/ci.yml/badge.svg)](https://github.com/Jonathan-N-Turner/open/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 ![Typing: mypy strict](https://img.shields.io/badge/mypy-strict-brightgreen)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Stop AI agents from repeating past mistakes — deterministically, with zero LLM calls at gate time.**
 
-`open` is a lightweight Python boundary gate (`scar_gate` v1.3 + `core`) you place in front of an AI agent's diffs, shell commands, or tool calls. Instead of hoping an agent remembers a 400-line system prompt, `open` checks each proposed action against past failure boundaries (**Scars**) and verified fixes (**Antidotes**), returning a deterministic routing verdict (`ALLOW`, `WARN`, `ESCALATE`, or `BLOCK`) plus a tamper-evident JSONL audit log.
+`open` is a lightweight Python boundary gate (`scar_gate` v1.3 + `core`) you place in front of an AI agent's action plans, diffs, or tool calls. Instead of hoping an agent remembers a 400-line system prompt (or trusting an agent not to talk itself past a rule), `open` checks each proposed action against past failure boundaries (**Scars**) and verified fixes (**Antidotes**), returning a deterministic routing verdict (`ALLOW`, `WARN`, `ESCALATE`, or `BLOCK`), a plain-English explanation (`gate.explain(event)`), and a tamper-evident JSONL audit log.
 
 ---
 
@@ -28,14 +29,15 @@
    python3 -S benchmarks/scar_stress_test.py
    ```
    Proves all 9 adversarial boundary scenarios (noise-floor rejection, self-attestation spoofing, scar flooding, dual-clock decay, critical policy floor, cross-bucket isolation, tie-breaking) using only Python 3.10+ stdlib.
-2. **Watch a full agent harness loop in 30 seconds:**
+2. **Watch a full agent harness loop in 30 seconds (with zero-server local ONNX or offline mode):**
    ```bash
    pip install -e .
-   python3 examples/harness_loop.py
+   python3 examples/harness_loop.py --local-onnx        # Zero-server local CPU semantic embeddings
+   python3 examples/unpack_boundaries.py --local-onnx   # Plain-English explain() on authority, decay & buckets
    ```
-   Watches a mock agent propose unsafe SQL -> get `BLOCK`ed with structured corrective feedback -> revise to parameterized SQL -> pass `ALLOW` -> survive a deleted ChromaDB folder with zero amnesia -> verify the SHA-256 audit log.
+   *(Drop `--local-onnx` for instant offline execution without downloading the ~79 MB ONNX model, or pass `--ollama nomic-embed-text`.)*
 3. **Wire it into your own agent or CI pipeline (5 minutes):**
-   Point [`ContextualGate.from_directory(".open_gate", ...)`](#plug-and-play-harness-integration) at local Ollama (`nomic-embed-text` or `qwen3-embedding`), calibrate `tau_0` on your repo (`benchmarks/calibrate_tau.py`), record 3–5 real past bugs/rules as `ScarRecord`s, and call `gate.guard(proposal)` before executing actions.
+   Use [`ContextualGate.from_directory(".open_gate", ...)`](#plug-and-play-harness-integration) with `LocalOnnxEmbeddingAdapter()` (zero server) or `OllamaEmbeddingAdapter("nomic-embed-text")`. For small static scar sets (<500 boundaries), pass `use_vector_store=False` to skip ChromaDB altogether and run purely against `handoff.jsonl`.
 
 ---
 
@@ -188,39 +190,42 @@ assert log.verify_integrity()
 
 ## Plug-and-Play Harness Integration
 
-Drop `scar_gate` into any agent loop, CI check, or tool wrapper in 10 lines using [`ContextualGate.from_directory()`](packages/scar_gate/gate.py). It manages `handoff.jsonl` + the disposable ChromaDB cache automatically—and auto-rebuilds the cache from JSONL on startup if the cache directory is ever wiped:
+Drop `scar_gate` into any agent loop, CI check, or tool wrapper in 10 lines using [`ContextualGate.from_directory()`](packages/scar_gate/gate.py). It manages `handoff.jsonl` + the disposable ChromaDB cache automatically—and self-heals from JSONL on startup if the cache directory is ever wiped or corrupted:
 
 ```python
-from core.embeddings import OllamaEmbeddingAdapter
+from core.embeddings import LocalOnnxEmbeddingAdapter  # Zero server; or OllamaEmbeddingAdapter("nomic-embed-text")
 from scar_gate import ContextualGate, RoutingAction
 
+embedder = LocalOnnxEmbeddingAdapter()
 gate = ContextualGate.from_directory(
     ".open_gate",
-    embedding_provider=OllamaEmbeddingAdapter("nomic-embed-text"),
+    tau_0=embedder.recommended_tau_0,   # 0.15 for MiniLM; calibrate for Ollama models
+    embedding_provider=embedder,
+    use_vector_store=True,              # Set False for <500 scars to skip ChromaDB altogether
 )
 
-event = gate.guard(proposed_patch, namespace="payments_api", logical_step=step)
+event = gate.guard(proposed_plan, namespace="payments_api", logical_step=step)
+print(gate.explain(event))              # Plain-English narrative for logs or human reviewers
 
 if event.action == RoutingAction.BLOCK:
     retry_prompt = gate.format_feedback(event)  # Structured scar + verified mitigation guidance
 elif event.action == RoutingAction.ESCALATE:
-    approved = request_human_review(proposed_patch, gate.format_feedback(event))
+    approved = request_human_review(proposed_plan, gate.explain(event))
     gate.record_override(
-        artifact_id=event.artifact_id or "patch",
+        artifact_id=event.artifact_id or "plan",
         override_action=RoutingAction.ALLOW if approved else RoutingAction.BLOCK,
         original_action=event.action,
         reason="Human reviewer decision",
     )
 elif event.action in (RoutingAction.ALLOW, RoutingAction.WARN):
-    apply_patch(proposed_patch)
+    execute_plan(proposed_plan)
 ```
 
-Run the complete self-contained harness demo (block -> structured retry -> verified pass -> cache wipe -> zero-amnesia recovery -> offline calibration):
+Run the self-contained demos (zero-server local ONNX, local Ollama, or fast offline lexical mode):
 
 ```bash
-python3 examples/harness_loop.py
-# Or against local Ollama:
-python3 examples/harness_loop.py --ollama nomic-embed-text
+python3 examples/harness_loop.py --local-onnx
+python3 examples/unpack_boundaries.py --local-onnx
 ```
 
 ---
@@ -231,7 +236,7 @@ Most guardrails fail in practice because operators drift across a dozen poorly u
 
 | Knob | Default | What It Controls |
 | :--- | :---: | :--- |
-| `tau_0` | `0.35` | Baseline cosine noise floor for your embedding model (calibrated empirically, not guessed). |
+| `tau_0` | `0.35` | Baseline cosine noise floor for your embedding model (`0.15` for `LocalOnnxEmbeddingAdapter`; calibrate for Ollama models). |
 | `sensitivity` | `0.50` | Risk strictness in `(0, 1]`. Maps deterministically to `block_threshold` and `warn_threshold`. |
 | `half_life_days` | `30.0` | Calendar half-life paired with logical step decay so idle repos don't forget prematurely and active repos don't stay stale. |
 
@@ -254,20 +259,20 @@ print(report.empirical_tau_0, report.override_rate, report.recommended_sensitivi
 
 ---
 
-## What to Expect If You Adopt This Code
+## When to Use `open` (and When to Use a Linter Instead)
 
 Clear expectations save everyone time:
 
-- **What ships in Release 1:**
-  - An embeddable, strictly typed (`mypy --strict`) Python library (`packages/core` + `packages/scar_gate`) with deterministic math, Pydantic v2 contracts, hash-chained JSONL persistence, ChromaDB derived caching + automatic zero-amnesia re-indexing (`ContextualGate.from_directory`), structured retry feedback (`format_feedback`), an Ollama embedding adapter, an offline calibrator, and a runnable harness loop (`examples/harness_loop.py`).
-- **What you wire in:**
-  - **Call site:** Call `gate.guard(content)` / `gate.evaluate(candidate)` wherever your agent proposes a diff, shell command, deployment plan, or tool payload—and route on `ALLOW` / `WARN` / `ESCALATE` / `BLOCK`.
-  - **Embeddings:** Point `OllamaEmbeddingAdapter` at a local Ollama model (`nomic-embed-text`, `qwen3-embedding`) or implement the 2-method `EmbeddingProvider` protocol for your own embedding endpoint. (`DeterministicHashEmbeddingProvider` is strictly for offline tests, not semantic matching.)
-  - **Write-back loop:** Seed `ScarRecord`s from past postmortems, failed tests, or rejected PRs, and record verified fixes (`record_antidote`) and reviewer overrides (`record_override`) as your harness runs.
-- **What this is NOT (yet):**
-  - Not a standalone HTTP proxy server, SaaS dashboard, or drop-in IDE extension.
-  - Does not call an LLM internally—routing and calibration are 100% deterministic math.
-  - Complements—rather than replaces—sandboxes, compilers, linters, and deterministic tests.
+- **Where `open` shines:** **Operational, architectural, and plan-level negative-space memory**—preventing autonomous agents from repeating known institutional mistakes (destructive prod migrations, non-idempotent payment retries, un-drained deploys, auth bypasses) while blocking them from self-approving past `peer_reviewed` or `policy` rules.
+- **Where static tools win:** Raw syntactic/structural checks (secret regexes, AST patterns, Semgrep rules, type checkers) should remain deterministic linters—embeddings naturally see similar vocabulary in vulnerable vs. fixed raw syntax. Use `open` *alongside* linters and sandboxes, not instead of them.
+- **Right-sizing storage:** If you only maintain a handful to a few hundred scars, pass `use_vector_store=False` to skip ChromaDB and run purely in-memory backed by append-only `handoff.jsonl`. Turn on ChromaDB when scaling to large multi-namespace boundary histories.
+- **Embedding choices:**
+  - `LocalOnnxEmbeddingAdapter()` — zero-server local CPU semantic embeddings (`all-MiniLM-L6-v2`, reuses ChromaDB's ONNX runtime).
+  - `OllamaEmbeddingAdapter("nomic-embed-text" | "qwen3-embedding")` — local Ollama server for code-focused embeddings.
+  - `EmbeddingProvider` protocol — 2-method interface for any custom or hosted embedder.
+  - `DeterministicHashEmbeddingProvider` — strictly for fast offline unit tests, not semantic matching.
+- **Release 1 scope boundaries:**
+  - Embeddable Python library (not a hosted HTTP proxy or IDE plugin).
   - `packages/mind` (automatic `T0`/`T1`/`T2` memory promotion and anticipatory query pump) is a documented **Release 2 roadmap stub** in [packages/mind/README.md](packages/mind/README.md), with zero unfinished code shipped in Release 1.
 
 ---
@@ -276,44 +281,48 @@ Clear expectations save everyone time:
 
 ```text
 open/
-├── .github/workflows/ci.yml         # Python 3.10–3.12 CI: stdlib stress test, pytest, strict mypy, harness demo
+├── .github/workflows/ci.yml         # Python 3.10–3.12 CI: stdlib stress test, pytest, strict mypy, examples
+├── LICENSE                          # MIT License
 ├── pyproject.toml                   # Python >= 3.10, pydantic>=2.0, chromadb, pytest, mypy
 ├── README.md
 ├── packages/
 │   ├── core/
 │   │   ├── schemas.py               # Pydantic v2 contracts: CandidateArtifact, ScarRecord, AntidoteRecord, RoutingAction, HandoffEvent
 │   │   ├── handoff_log.py           # Append-only SHA-256 hash-chained JSONL ledger + replay_state
-│   │   ├── embeddings.py            # EmbeddingProvider protocol + OllamaEmbeddingAdapter
+│   │   ├── embeddings.py            # EmbeddingProvider, LocalOnnxEmbeddingAdapter, OllamaEmbeddingAdapter
 │   │   └── calibrator.py            # Offline JSONL telemetry reader (empirical tau_0 & override rates)
 │   ├── scar_gate/
 │   │   ├── config.py                # 3-knob GateConfig + locked AdvancedConfig (pure stdlib)
 │   │   ├── math_core.py             # sharpened_sim, dual_clock_decay, deduplicate_scars, score_buckets (pure stdlib)
-│   │   ├── gate.py                  # ContextualGate (v1.3): from_directory, guard, evaluate, format_feedback
+│   │   ├── gate.py                  # ContextualGate (v1.3): from_directory, guard, evaluate, format_feedback, explain
 │   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + zero-amnesia JSONL re-index
 │   └── mind/
 │       └── README.md                # Release 2 roadmap stub: DIE v0.1 (T0/T1/T2 + anticipatory query pump)
 ├── examples/
-│   └── harness_loop.py              # Plug-and-play propose -> guard -> feedback retry -> recovery harness demo
+│   ├── harness_loop.py              # Plug-and-play propose -> guard -> feedback retry -> recovery harness demo
+│   └── unpack_boundaries.py         # Authority separation, dual-clock decay & bucket isolation with plain-English explain()
 ├── benchmarks/
 │   ├── scar_stress_test.py          # Zero-dependency 9-case deterministic stress test
 │   └── calibrate_tau.py             # Local Ollama baseline cosine calibration on real code diffs
 └── tests/
     ├── test_math_core.py            # Decay, sharpening, deduplication, tie-breaker, authority-separation tests
-    ├── test_gate_routing.py         # All 9 adversarial cases end-to-end via ContextualGate + calibrator
-    └── test_store_reindex.py        # Ephemeral ChromaDB partition filtering + JSONL zero-amnesia re-index
+    ├── test_gate_routing.py         # All 9 adversarial cases, explain(), LocalOnnxEmbeddingAdapter & calibrator tests
+    └── test_store_reindex.py        # Ephemeral ChromaDB partition filtering + JSONL zero-amnesia & corruption recovery
 ```
 
 ### Verification Commands
 
 ```bash
 python3 -S benchmarks/scar_stress_test.py   # 9/9 zero-dependency stdlib stress suite
-pytest                                      # 30 unit, routing, calibration, and ChromaDB re-index tests
-mypy && mypy benchmarks/ tests/ examples/   # Strict static typing across all 16 Python files
+pytest                                      # 32 unit, routing, explain, calibration & ChromaDB recovery tests
+mypy && mypy benchmarks/ tests/ examples/   # Strict static typing across all 17 Python files
 python3 examples/harness_loop.py            # End-to-end plug-and-play harness walkthrough
+python3 examples/unpack_boundaries.py       # Authority, decay & bucket isolation with gate.explain()
 ```
 
 ---
 
-## Authors
+## License & Authors
 
-Co-authored by **Jonathan-N-Turner** and **Antigravity**.
+Licensed under the [MIT License](LICENSE). Co-authored by **Jonathan-N-Turner** and **Antigravity**.
+

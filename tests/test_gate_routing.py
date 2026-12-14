@@ -364,3 +364,85 @@ def test_offline_calibrator_computes_empirical_tau_and_override_rates(tmp_path: 
     assert 0.10 <= report.empirical_tau_0 <= 0.85
     assert report.recommended_sensitivity_delta < 0.0
     assert log.verify_integrity()
+
+
+def test_gate_explain_unpacks_all_verdicts_in_plain_english(tmp_path: Path) -> None:
+    gate, _ = _make_gate(tmp_path, "explain")
+
+    # 1. Clean allow with no boundaries
+    clean_ev = gate.evaluate(_candidate("cand_clean"))
+    clean_text = gate.explain(clean_ev)
+    assert "Allowed:" in clean_text
+    assert "tau_0=0.35" in clean_text
+
+    # 2. Block with unauthorized spoof + recommended verified fix
+    gate.record_scar(
+        ScarRecord(
+            scar_id="scar_prod_drop",
+            summary="Destructive DROP TABLE on production database",
+            failure_mode="data_loss",
+            bucket="security",
+            severity=0.95,
+            authority=AuthorityTier.POLICY,
+            embedding=_vec_with_cosine(0.96),
+            created_at=BASE_TIME,
+            logical_step=10,
+        )
+    )
+    gate.record_antidote(
+        AntidoteRecord(
+            antidote_id="anti_spoof",
+            summary="Agent self-claim",
+            mitigation="Probably safe",
+            bucket="security",
+            target_scar_id="scar_prod_drop",
+            authority=AuthorityTier.HEURISTIC,
+            verified=True,
+            embedding=_vec_with_cosine(0.99),
+            created_at=BASE_TIME,
+            logical_step=10,
+        )
+    )
+    block_ev = gate.evaluate(_candidate("cand_block", logical_step=10))
+    block_text = gate.explain(block_ev)
+    assert "Blocked in 'security'" in block_text
+    assert "scar_prod_drop" in block_text
+    assert "anti_spoof" in block_text
+    assert "insufficient authority" in block_text
+
+    # 3. Mitigated allow
+    gate.record_antidote(
+        AntidoteRecord(
+            antidote_id="anti_snapshot",
+            summary="Snapshot backup before archive",
+            mitigation="Export verified backup snapshot before archiving table",
+            bucket="security",
+            target_scar_id="scar_prod_drop",
+            authority=AuthorityTier.POLICY,
+            verified=True,
+            embedding=_vec_with_cosine(0.99),
+            created_at=BASE_TIME,
+            logical_step=10,
+        )
+    )
+    mit_ev = gate.evaluate(_candidate("cand_mitigated", logical_step=10))
+    mit_text = gate.explain(mit_ev)
+    assert "Allowed (mitigated)" in mit_text
+    assert "anti_snapshot" in mit_text
+
+
+def test_local_onnx_adapter_normalizes_vectors() -> None:
+    from core.embeddings import EmbeddingProvider, LocalOnnxEmbeddingAdapter
+
+    adapter = LocalOnnxEmbeddingAdapter(normalize=True)
+    assert isinstance(adapter, EmbeddingProvider)
+    assert adapter.model_name == "onnx-all-MiniLM-L6-v2"
+    assert adapter.recommended_tau_0 == 0.15
+    assert adapter.embed_batch([]) == []
+
+    # Inject a lightweight stub callable to verify normalization without downloading ONNX in CI.
+    adapter._fn = lambda texts: [[3.0, 4.0] for _ in texts]
+    vec = adapter.embed("plan: drop table")
+    assert math.isclose(vec[0], 0.6, abs_tol=1e-9)
+    assert math.isclose(vec[1], 0.8, abs_tol=1e-9)
+

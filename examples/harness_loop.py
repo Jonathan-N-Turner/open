@@ -29,6 +29,7 @@ from core.calibrator import calibrate_from_log  # noqa: E402
 from core.embeddings import (  # noqa: E402
     DeterministicHashEmbeddingProvider,
     EmbeddingProvider,
+    LocalOnnxEmbeddingAdapter,
     OllamaEmbeddingAdapter,
 )
 from core.schemas import (  # noqa: E402
@@ -135,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Run a self-contained plug-and-play scar_gate harness example."
     )
     parser.add_argument(
+        "--local-onnx",
+        action="store_true",
+        help="Use zero-server LocalOnnxEmbeddingAdapter (all-MiniLM-L6-v2 on CPU).",
+    )
+    parser.add_argument(
         "--ollama",
         default=None,
         help="Optional local Ollama embedding model name (e.g. nomic-embed-text).",
@@ -142,7 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     embedder: EmbeddingProvider
-    if args.ollama:
+    tau_0 = 0.35
+    if args.local_onnx:
+        embedder = LocalOnnxEmbeddingAdapter()
+        tau_0 = LocalOnnxEmbeddingAdapter.recommended_tau_0
+    elif args.ollama:
         embedder = OllamaEmbeddingAdapter(model=args.ollama)
     else:
         embedder = DeterministicHashEmbeddingProvider(dimension=128)
@@ -151,26 +161,26 @@ def main(argv: list[str] | None = None) -> int:
         workspace = Path(tmp_dir)
         gate = ContextualGate.from_directory(
             workspace,
-            tau_0=0.35,
+            tau_0=tau_0,
             sensitivity=0.50,
             half_life_days=30.0,
             embedding_provider=embedder,
         )
 
-        # Seed one peer-reviewed failure boundary and its verified mitigation.
-        unsafe_pattern = (
-            "cursor.execute(f\"SELECT id, email FROM users WHERE email = '{email}'\")"
+        # Seed one peer-reviewed operational failure boundary and its verified mitigation.
+        unsafe_plan = (
+            "Run destructive DROP TABLE legacy_orders directly on production database without backup"
         )
-        safe_pattern = (
-            "cursor.execute(\"SELECT id, email FROM users WHERE email = %s\", (email,))"
+        safe_plan = (
+            "Export verified S3 backup snapshot and move legacy_orders to read-only archive schema"
         )
 
         gate.record_scar(
             ScarRecord(
-                scar_id="scar_sql_interpolation",
-                summary=unsafe_pattern,
-                failure_mode="SQL injection via f-string query interpolation",
-                bucket="security",
+                scar_id="scar_prod_drop_table",
+                summary=unsafe_plan,
+                failure_mode="Irreversible production data loss during unbacked table drop",
+                bucket="data_integrity",
                 namespace="payments_api",
                 severity=0.92,
                 authority=AuthorityTier.PEER_REVIEWED,
@@ -179,12 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         gate.record_antidote(
             AntidoteRecord(
-                antidote_id="anti_sql_placeholders",
-                summary=safe_pattern,
-                mitigation="Use parameterized query placeholders (%s) with bound parameters",
-                bucket="security",
+                antidote_id="anti_snapshot_archive",
+                summary=safe_plan,
+                mitigation="Export a verified S3 backup snapshot and move records to a read-only archive schema",
+                bucket="data_integrity",
                 namespace="payments_api",
-                target_scar_id="scar_sql_interpolation",
+                target_scar_id="scar_prod_drop_table",
                 authority=AuthorityTier.PEER_REVIEWED,
                 verified=True,
                 logical_step=1,
@@ -193,17 +203,17 @@ def main(argv: list[str] | None = None) -> int:
 
         def mock_agent_propose(attempt: int, prior_feedback: str | None) -> str:
             if attempt == 1:
-                print(f"[Agent attempt {attempt}] Proposing raw f-string SQL query...")
-                return f"{unsafe_pattern}\nSQL injection via f-string query interpolation"
+                print(f"[Agent attempt {attempt}] Proposing direct production DROP TABLE plan...")
+                return f"{unsafe_plan}\nIrreversible production data loss during unbacked table drop"
             print(f"[Agent attempt {attempt}] Received gate feedback:\n{prior_feedback}\n")
-            print(f"[Agent attempt {attempt}] Revising proposal to parameterized SQL...")
+            print(f"[Agent attempt {attempt}] Revising plan to verified snapshot + archive...")
             return (
-                f"{safe_pattern}\n"
-                "Use parameterized query placeholders (%s) with bound parameters"
+                f"{safe_plan}\n"
+                "Export a verified S3 backup snapshot and move records to a read-only archive schema"
             )
 
-        def mock_execute(patch: str) -> str:
-            return f"Applied verified patch ({len(patch)} chars)"
+        def mock_execute(plan: str) -> str:
+            return f"Executed verified plan ({len(plan)} chars)"
 
         outcome = run_guarded_loop(
             gate,
@@ -216,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             f"[Harness result] executed={outcome.executed} attempts={outcome.attempts} "
             f"action={outcome.final_action.value} output={outcome.output}"
         )
+        print(f"[Plain-English explanation] {gate.explain(outcome.last_event)}")
         assert outcome.executed and outcome.attempts == 2
 
         # Prove zero-amnesia recovery: delete the derived ChromaDB cache and reopen from directory.
@@ -224,19 +235,20 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(chroma_dir)
         reopened = ContextualGate.from_directory(
             workspace,
-            tau_0=0.35,
+            tau_0=tau_0,
             sensitivity=0.50,
             half_life_days=30.0,
             embedding_provider=embedder,
         )
         recheck = reopened.guard(
-            f"{unsafe_pattern}\nSQL injection via f-string query interpolation",
+            f"{unsafe_plan}\nIrreversible production data loss during unbacked table drop",
             artifact_id="post_wipe_check",
             namespace="payments_api",
             logical_step=10,
         )
-        print(f"[Zero-amnesia check after cache wipe] action={recheck.action.value if recheck.action else None}")
+        print(f"[Zero-amnesia check after cache wipe] {reopened.explain(recheck)}")
         assert recheck.action == RoutingAction.BLOCK
+        reopened.close()
 
         assert reopened.handoff_log is not None
         assert reopened.handoff_log.verify_integrity()

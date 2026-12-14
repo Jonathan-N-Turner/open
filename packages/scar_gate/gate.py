@@ -449,3 +449,100 @@ class ContextualGate:
 
         return "\n".join(lines)
 
+    def explain(self, event: HandoffEvent) -> str:
+        """Unpack a gate verdict into plain English for developers and reviewers.
+
+        Translates numerical pressures, threshold margins, cluster deduplication,
+        and authority rejections into a concise, readable narrative with zero LLM calls.
+        """
+        action = event.action
+        pressure = event.overall_pressure if event.overall_pressure is not None else 0.0
+        tau_0 = float(event.metadata.get("tau_0", self._config.tau_0))
+        t_block = float(
+            event.metadata.get(
+                "block_threshold", self._config.block_threshold(self._advanced)
+            )
+        )
+        t_warn = float(
+            event.metadata.get(
+                "warn_threshold", self._config.warn_threshold(self._advanced)
+            )
+        )
+
+        if not event.bucket_breakdowns:
+            return (
+                f"Allowed: no past failure boundaries matched above the similarity "
+                f"noise floor (tau_0={tau_0:.2f})."
+            )
+
+        dominant = event.bucket_breakdowns[0]
+        primary_scar_id = dominant.matched_scar_ids[0] if dominant.matched_scar_ids else None
+        primary_scar = self._scars.get(primary_scar_id) if primary_scar_id else None
+
+        if primary_scar is not None:
+            scar_desc = (
+                f"'{primary_scar.scar_id}' ({primary_scar.authority.value}, "
+                f"severity {primary_scar.severity:.2f}: \"{primary_scar.summary}\")"
+            )
+        elif primary_scar_id is not None:
+            scar_desc = f"'{primary_scar_id}'"
+        else:
+            scar_desc = "a recorded boundary"
+
+        parts: list[str] = []
+        if action == RoutingAction.BLOCK:
+            parts.append(
+                f"Blocked in '{dominant.bucket}' (pressure {pressure:.2f} >= "
+                f"block threshold {t_block:.2f}): matches past failure {scar_desc}."
+            )
+        elif action == RoutingAction.ESCALATE:
+            parts.append(
+                f"Escalated for human review in '{dominant.bucket}' (pressure {pressure:.2f} "
+                f"sits inside the {self._advanced.tie_breaker_margin:.2f} conservative margin "
+                f"below block threshold {t_block:.2f}): resembles past failure {scar_desc}."
+            )
+        elif action == RoutingAction.WARN:
+            parts.append(
+                f"Allowed with warning in '{dominant.bucket}' (pressure {pressure:.2f} >= "
+                f"warn threshold {t_warn:.2f}): resembles past failure {scar_desc}."
+            )
+        elif action == RoutingAction.ALLOW and dominant.applied_antidote_ids:
+            applied = ", ".join(f"'{aid}'" for aid in dominant.applied_antidote_ids)
+            parts.append(
+                f"Allowed (mitigated) in '{dominant.bucket}': matched {scar_desc} "
+                f"(raw pressure {dominant.raw_pressure:.2f} -> residual {pressure:.2f} "
+                f"after verified mitigation {applied})."
+            )
+        else:
+            parts.append(
+                f"Allowed: matched {scar_desc} in '{dominant.bucket}', but residual "
+                f"pressure ({pressure:.2f}) is below the warning threshold ({t_warn:.2f}) "
+                "due to age decay or weak overlap."
+            )
+
+        if len(dominant.matched_scar_ids) > dominant.deduplicated_clusters:
+            parts.append(
+                f"Deduplicated {len(dominant.matched_scar_ids)} near-identical scars into "
+                f"{dominant.deduplicated_clusters} cluster(s) to prevent duplicate-log inflation."
+            )
+
+        if dominant.rejected_antidote_ids:
+            rejected = ", ".join(f"'{aid}'" for aid in dominant.rejected_antidote_ids)
+            parts.append(
+                f"Ignored {len(dominant.rejected_antidote_ids)} unauthorized mitigation(s) "
+                f"({rejected}) due to insufficient authority rank or missing verification."
+            )
+
+        if action in (RoutingAction.BLOCK, RoutingAction.ESCALATE) and primary_scar is not None:
+            for anti in self._antidotes.values():
+                if (
+                    anti.target_scar_id == primary_scar.scar_id
+                    and anti.verified
+                    and anti.authority.rank >= primary_scar.authority.rank
+                ):
+                    parts.append(f"Recommended verified fix: {anti.mitigation}.")
+                    break
+
+        return " ".join(parts)
+
+

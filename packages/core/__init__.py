@@ -5,6 +5,7 @@ from core.embeddings import (
     DeterministicHashEmbeddingProvider,
     EmbeddingError,
     EmbeddingProvider,
+    LocalOnnxEmbeddingAdapter,
     OllamaEmbeddingAdapter,
 )
 from core.handoff_log import HandoffLog
@@ -29,6 +30,7 @@ __all__ = [
     "EmbeddingProvider",
     "HandoffEvent",
     "HandoffLog",
+    "LocalOnnxEmbeddingAdapter",
     "OllamaEmbeddingAdapter",
     "RoutingAction",
     "ScarRecord",

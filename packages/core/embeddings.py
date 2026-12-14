@@ -193,3 +193,63 @@ class DeterministicHashEmbeddingProvider:
 
     def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
         return [self.embed(t) for t in texts]
+
+
+class LocalOnnxEmbeddingAdapter:
+    """Zero-server local CPU semantic embedding adapter using ONNX MiniLM-L6-v2.
+
+    Reuses ChromaDB's built-in ``ONNXMiniLM_L6_V2`` runtime (no Ollama daemon,
+    no API keys, and no extra pip packages required). The ~79 MB ONNX model is
+    loaded lazily on first ``embed()`` call and cached locally by ChromaDB.
+
+    Note:
+        ``all-MiniLM-L6-v2`` has a much lower background cosine noise floor than
+        models like ``nomic-embed-text``. Use ``recommended_tau_0`` (``0.15``) as
+        a starting point or run ``calibrate_from_log`` on your domain traffic.
+    """
+
+    recommended_tau_0: float = 0.15
+
+    def __init__(self, *, normalize: bool = True) -> None:
+        self._normalize = normalize
+        self._fn: Any | None = None
+
+    @property
+    def model_name(self) -> str:
+        return "onnx-all-MiniLM-L6-v2"
+
+    def _load(self) -> Any:
+        if self._fn is None:
+            try:
+                import importlib
+
+                ef_mod = importlib.import_module("chromadb.utils.embedding_functions")
+                onnx_cls = getattr(ef_mod, "ONNXMiniLM_L6_V2")
+                self._fn = onnx_cls()
+            except Exception as exc:
+                raise EmbeddingError(
+                    "Unable to initialize local ONNXMiniLM_L6_V2 embedding model. "
+                    "Ensure chromadb and onnxruntime are installed."
+                ) from exc
+        return self._fn
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        fn = self._load()
+        try:
+            raw_vectors = fn(list(texts))
+        except Exception as exc:
+            raise EmbeddingError(f"Local ONNX embedding failed: {exc}") from exc
+
+        result: list[list[float]] = []
+        for raw in raw_vectors:
+            tolist_fn = getattr(raw, "tolist", None)
+            vec_raw = tolist_fn() if callable(tolist_fn) else list(raw)
+            vec = [float(x) for x in vec_raw]
+            result.append(_l2_normalize(vec) if self._normalize else vec)
+        return result
+
+    def embed(self, text: str) -> list[float]:
+        return self.embed_batch([text])[0]
+
