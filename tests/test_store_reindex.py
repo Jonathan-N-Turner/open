@@ -265,3 +265,73 @@ def test_reindex_recomputes_missing_embeddings_with_provider(tmp_path: Path) -> 
     assert len(hits) == 1
     assert hits[0][0].scar_id == "scar_text_only"
     assert math.isclose(hits[0][1], 1.0, abs_tol=1e-6)
+
+
+def test_from_directory_auto_rebuilds_deleted_cache_and_formats_feedback(tmp_path: Path) -> None:
+    import shutil
+
+    embedder = DeterministicHashEmbeddingProvider(dimension=64)
+    gate_dir = tmp_path / "gate_workspace"
+
+    gate = ContextualGate.from_directory(
+        gate_dir,
+        embedding_provider=embedder,
+    )
+    gate.record_scar(
+        ScarRecord(
+            scar_id="scar_eval_exec",
+            summary="Untrusted input passed to eval()",
+            failure_mode="arbitrary_code_execution",
+            bucket="security",
+            namespace="harness_ns",
+            severity=0.95,
+            authority=AuthorityTier.POLICY,
+            created_at=BASE_TIME,
+        )
+    )
+    gate.record_antidote(
+        AntidoteRecord(
+            antidote_id="anti_ast_literal_eval",
+            summary="Use ast.literal_eval for structured literals",
+            mitigation="Replace eval() with ast.literal_eval() or explicit JSON parsing",
+            bucket="security",
+            namespace="harness_ns",
+            target_scar_id="scar_eval_exec",
+            authority=AuthorityTier.POLICY,
+            verified=True,
+            created_at=BASE_TIME,
+        )
+    )
+
+    first = gate.guard(
+        "Untrusted input passed to eval()\narbitrary_code_execution",
+        artifact_id="attempt_1",
+        namespace="harness_ns",
+        now=BASE_TIME,
+    )
+    assert first.action == RoutingAction.BLOCK
+    feedback = gate.format_feedback(first)
+    assert "[SCAR_GATE BLOCK]" in feedback
+    assert "scar_eval_exec" in feedback
+    assert "anti_ast_literal_eval" in feedback
+
+    # Delete the entire derived ChromaDB directory and reopen via from_directory().
+    shutil.rmtree(gate_dir / "chroma_cache")
+    reopened = ContextualGate.from_directory(
+        gate_dir,
+        embedding_provider=embedder,
+    )
+    assert reopened.store is not None
+    assert reopened.store.scars_prior_count == 1
+    assert reopened.store.knowledge_live_count == 1
+
+    second = reopened.guard(
+        "Untrusted input passed to eval()\narbitrary_code_execution",
+        artifact_id="attempt_2",
+        namespace="harness_ns",
+        now=BASE_TIME,
+    )
+    assert second.action == RoutingAction.BLOCK
+    assert reopened.handoff_log is not None
+    assert reopened.handoff_log.verify_integrity()
+

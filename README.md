@@ -155,6 +155,45 @@ assert log.verify_integrity()
 
 ---
 
+## Plug-and-Play Harness Integration
+
+Drop `scar_gate` into any agent loop, CI check, or tool wrapper in 10 lines using [`ContextualGate.from_directory()`](packages/scar_gate/gate.py). It manages `handoff.jsonl` + the disposable ChromaDB cache automatically—and auto-rebuilds the cache from JSONL on startup if the cache directory is ever wiped:
+
+```python
+from core.embeddings import OllamaEmbeddingAdapter
+from scar_gate import ContextualGate, RoutingAction
+
+gate = ContextualGate.from_directory(
+    ".open_gate",
+    embedding_provider=OllamaEmbeddingAdapter("nomic-embed-text"),
+)
+
+event = gate.guard(proposed_patch, namespace="payments_api", logical_step=step)
+
+if event.action == RoutingAction.BLOCK:
+    retry_prompt = gate.format_feedback(event)  # Structured scar + verified mitigation guidance
+elif event.action == RoutingAction.ESCALATE:
+    approved = request_human_review(proposed_patch, gate.format_feedback(event))
+    gate.record_override(
+        artifact_id=event.artifact_id or "patch",
+        override_action=RoutingAction.ALLOW if approved else RoutingAction.BLOCK,
+        original_action=event.action,
+        reason="Human reviewer decision",
+    )
+elif event.action in (RoutingAction.ALLOW, RoutingAction.WARN):
+    apply_patch(proposed_patch)
+```
+
+Run the complete self-contained harness demo (block -> structured retry -> verified pass -> cache wipe -> zero-amnesia recovery -> offline calibration):
+
+```bash
+python3 examples/harness_loop.py
+# Or against local Ollama:
+python3 examples/harness_loop.py --ollama nomic-embed-text
+```
+
+---
+
 ## Only 3 Public Knobs (Plus Offline Calibration)
 
 Most guardrails fail in practice because operators drift across a dozen poorly understood thresholds. `ContextualGate` exposes **3 public knobs** and locks internal math invariants inside `AdvancedConfig`:
@@ -189,14 +228,15 @@ print(report.empirical_tau_0, report.override_rate, report.recommended_sensitivi
 Clear expectations save everyone time:
 
 - **What ships in Release 1:**
-  - An embeddable, strictly typed (`mypy --strict`) Python library (`packages/core` + `packages/scar_gate`) with deterministic math, Pydantic v2 contracts, hash-chained JSONL persistence, ChromaDB derived caching + zero-amnesia re-indexing, an Ollama embedding adapter, and an offline calibrator.
+  - An embeddable, strictly typed (`mypy --strict`) Python library (`packages/core` + `packages/scar_gate`) with deterministic math, Pydantic v2 contracts, hash-chained JSONL persistence, ChromaDB derived caching + automatic zero-amnesia re-indexing (`ContextualGate.from_directory`), structured retry feedback (`format_feedback`), an Ollama embedding adapter, an offline calibrator, and a runnable harness loop (`examples/harness_loop.py`).
 - **What you wire in:**
-  - **Call site:** Call `gate.evaluate(candidate)` wherever your agent proposes a diff, shell command, deployment plan, or tool payload—and enforce `ALLOW` / `WARN` / `ESCALATE` / `BLOCK` in your orchestrator or CI check.
+  - **Call site:** Call `gate.guard(content)` / `gate.evaluate(candidate)` wherever your agent proposes a diff, shell command, deployment plan, or tool payload—and route on `ALLOW` / `WARN` / `ESCALATE` / `BLOCK`.
   - **Embeddings:** Point `OllamaEmbeddingAdapter` at a local Ollama model (`nomic-embed-text`, `qwen3-embedding`) or implement the 2-method `EmbeddingProvider` protocol for your own embedding endpoint. (`DeterministicHashEmbeddingProvider` is strictly for offline tests, not semantic matching.)
-  - **Initial boundaries:** Seed `ScarRecord`s from past postmortems, rejected PRs, failed security checks, and human overrides.
+  - **Write-back loop:** Seed `ScarRecord`s from past postmortems, failed tests, or rejected PRs, and record verified fixes (`record_antidote`) and reviewer overrides (`record_override`) as your harness runs.
 - **What this is NOT (yet):**
   - Not a standalone HTTP proxy server, SaaS dashboard, or drop-in IDE extension.
   - Does not call an LLM internally—routing and calibration are 100% deterministic math.
+  - Complements—rather than replaces—sandboxes, compilers, linters, and deterministic tests.
   - `packages/mind` (automatic `T0`/`T1`/`T2` memory promotion and anticipatory query pump) is a documented **Release 2 roadmap stub** in [packages/mind/README.md](packages/mind/README.md), with zero unfinished code shipped in Release 1.
 
 ---
@@ -205,6 +245,7 @@ Clear expectations save everyone time:
 
 ```text
 open/
+├── .github/workflows/ci.yml         # Python 3.10–3.12 CI: stdlib stress test, pytest, strict mypy, harness demo
 ├── pyproject.toml                   # Python >= 3.10, pydantic>=2.0, chromadb, pytest, mypy
 ├── README.md
 ├── packages/
@@ -216,10 +257,12 @@ open/
 │   ├── scar_gate/
 │   │   ├── config.py                # 3-knob GateConfig + locked AdvancedConfig (pure stdlib)
 │   │   ├── math_core.py             # sharpened_sim, dual_clock_decay, deduplicate_scars, score_buckets (pure stdlib)
-│   │   ├── gate.py                  # ContextualGate (v1.3)
+│   │   ├── gate.py                  # ContextualGate (v1.3): from_directory, guard, evaluate, format_feedback
 │   │   └── store.py                 # ChromaDB derived cache (knowledge_live, scars_prior) + zero-amnesia JSONL re-index
 │   └── mind/
 │       └── README.md                # Release 2 roadmap stub: DIE v0.1 (T0/T1/T2 + anticipatory query pump)
+├── examples/
+│   └── harness_loop.py              # Plug-and-play propose -> guard -> feedback retry -> recovery harness demo
 ├── benchmarks/
 │   ├── scar_stress_test.py          # Zero-dependency 9-case deterministic stress test
 │   └── calibrate_tau.py             # Local Ollama baseline cosine calibration on real code diffs
@@ -233,8 +276,9 @@ open/
 
 ```bash
 python3 -S benchmarks/scar_stress_test.py   # 9/9 zero-dependency stdlib stress suite
-pytest                                      # 29 unit, routing, calibration, and ChromaDB re-index tests
-mypy && mypy benchmarks/ tests/             # Strict static typing across all 15 files
+pytest                                      # 30 unit, routing, calibration, and ChromaDB re-index tests
+mypy && mypy benchmarks/ tests/ examples/   # Strict static typing across all 16 Python files
+python3 examples/harness_loop.py            # End-to-end plug-and-play harness walkthrough
 ```
 
 ---

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import chromadb
@@ -39,6 +40,13 @@ class DerivedVectorStore:
     def __init__(self, client: Any | None = None) -> None:
         self._client: Any = client if client is not None else chromadb.EphemeralClient()
         self._ensure_collections()
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> DerivedVectorStore:
+        """Create a persistent derived ChromaDB cache stored under ``path``."""
+        resolved = Path(path)
+        resolved.mkdir(parents=True, exist_ok=True)
+        return cls(client=chromadb.PersistentClient(path=str(resolved)))
 
     def _ensure_collections(self) -> None:
         self._knowledge_live = self._client.get_or_create_collection(

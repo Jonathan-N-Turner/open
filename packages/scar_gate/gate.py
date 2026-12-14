@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from core.embeddings import EmbeddingProvider
 from core.handoff_log import HandoffLog
@@ -85,6 +87,57 @@ class ContextualGate:
             self._scars.update(scars)
             self._antidotes.update(antidotes)
 
+    @classmethod
+    def from_directory(
+        cls,
+        directory: str | Path,
+        *,
+        tau_0: float = 0.35,
+        sensitivity: float = 0.50,
+        half_life_days: float = 30.0,
+        advanced: AdvancedConfig | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        use_vector_store: bool = True,
+        top_k: int = 25,
+    ) -> ContextualGate:
+        """Plug-and-play constructor backed by a single workspace directory.
+
+        Stores the authoritative append-only ledger at ``<directory>/handoff.jsonl``
+        and (when ``use_vector_store=True``) a disposable ChromaDB cache at
+        ``<directory>/chroma_cache``. If the derived cache is missing or out of
+        sync with the JSONL ledger on startup, it is rebuilt automatically with
+        zero amnesia.
+        """
+        root = Path(directory)
+        root.mkdir(parents=True, exist_ok=True)
+        log = HandoffLog(root / "handoff.jsonl")
+
+        store: DerivedVectorStore | None = None
+        if use_vector_store:
+            from scar_gate.store import DerivedVectorStore
+
+            store = DerivedVectorStore.from_path(root / "chroma_cache")
+            scars, antidotes = log.replay_state()
+            if (len(scars) > 0 and store.scars_prior_count != len(scars)) or (
+                len(antidotes) > 0 and store.knowledge_live_count < len(antidotes)
+            ):
+                store.reindex_from_handoff_log(
+                    log,
+                    embedding_provider=embedding_provider,
+                    wipe_first=True,
+                )
+
+        return cls(
+            tau_0=tau_0,
+            sensitivity=sensitivity,
+            half_life_days=half_life_days,
+            advanced=advanced,
+            handoff_log=log,
+            store=store,
+            embedding_provider=embedding_provider,
+            top_k=top_k,
+        )
+
     @property
     def config(self) -> GateConfig:
         """Active 3-knob public gate configuration."""
@@ -94,6 +147,16 @@ class ContextualGate:
     def advanced(self) -> AdvancedConfig:
         """Active locked advanced configuration."""
         return self._advanced
+
+    @property
+    def handoff_log(self) -> HandoffLog | None:
+        """Attached append-only JSONL audit ledger, if configured."""
+        return self._log
+
+    @property
+    def store(self) -> DerivedVectorStore | None:
+        """Attached derived ChromaDB vector cache, if configured."""
+        return self._store
 
     def _resolve_embedding(self, text: str, existing: list[float] | None) -> list[float]:
         if existing is not None and len(existing) > 0:
@@ -291,3 +354,81 @@ class ContextualGate:
         if self._log is not None:
             return self._log.append(event)
         return event
+
+    def guard(
+        self,
+        content: str,
+        *,
+        artifact_id: str | None = None,
+        namespace: str = "default",
+        logical_step: int = 0,
+        embedding: list[float] | None = None,
+        now: datetime | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> HandoffEvent:
+        """One-call harness helper that wraps raw text into a CandidateArtifact and evaluates it."""
+        candidate = CandidateArtifact(
+            artifact_id=artifact_id or f"art_{uuid4().hex[:12]}",
+            content=content,
+            embedding=embedding,
+            namespace=namespace,
+            logical_step=logical_step,
+            metadata=metadata or {},
+        )
+        return self.evaluate(candidate, now=now)
+
+    def format_feedback(self, event: HandoffEvent) -> str:
+        """Render a deterministic, structured feedback block for agent retries or human review.
+
+        Pulls matched scar failure modes, available verified mitigations, and any
+        authority-rejected antidotes directly from the gate's recorded state.
+        """
+        action_label = event.action.value.upper() if event.action is not None else "UNKNOWN"
+        pressure = event.overall_pressure if event.overall_pressure is not None else 0.0
+        bucket = event.dominant_bucket or "none"
+        lines: list[str] = [
+            f"[SCAR_GATE {action_label}] pressure={pressure:.3f} bucket={bucket}",
+        ]
+
+        if not event.bucket_breakdowns:
+            lines.append("No active failure boundaries matched.")
+            return "\n".join(lines)
+
+        for breakdown in event.bucket_breakdowns:
+            lines.append(
+                f"- Bucket '{breakdown.bucket}': "
+                f"residual={breakdown.residual_pressure:.3f} (raw={breakdown.raw_pressure:.3f}, "
+                f"clusters={breakdown.deduplicated_clusters})"
+            )
+            for scar_id in breakdown.matched_scar_ids:
+                scar = self._scars.get(scar_id)
+                if scar is not None:
+                    lines.append(
+                        f"  * Scar [{scar.scar_id}] ({scar.authority.value}, severity={scar.severity:.2f}): "
+                        f"{scar.summary} — Failure mode: {scar.failure_mode}"
+                    )
+                    # Surface any verified authorized antidote linked to this scar as guidance.
+                    for anti in self._antidotes.values():
+                        if (
+                            anti.target_scar_id == scar.scar_id
+                            and anti.verified
+                            and anti.authority.rank >= scar.authority.rank
+                        ):
+                            lines.append(
+                                f"    Verified mitigation [{anti.antidote_id}]: {anti.mitigation}"
+                            )
+                else:
+                    lines.append(f"  * Scar [{scar_id}]")
+
+            if breakdown.applied_antidote_ids:
+                lines.append(
+                    f"  * Applied mitigations: {', '.join(breakdown.applied_antidote_ids)}"
+                )
+            if breakdown.rejected_antidote_ids:
+                lines.append(
+                    "  * Authority-rejected mitigations (insufficient rank or unverified): "
+                    f"{', '.join(breakdown.rejected_antidote_ids)}"
+                )
+
+        return "\n".join(lines)
+
