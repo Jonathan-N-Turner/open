@@ -1,0 +1,6 @@
+# Protected core ownership: changes to core contracts, math invariants,
+# gate routing, persistence, packaging, or CI require maintainer review.
+/packages/core/ @Jonathan-N-Turner
+/packages/scar_gate/ @Jonathan-N-Turner
+/pyproject.toml @Jonathan-N-Turner
+/.github/ @Jonathan-N-Turner
