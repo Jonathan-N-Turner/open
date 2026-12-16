@@ -24,20 +24,23 @@
 
 ## What to Do First (If You Just Found This Repo)
 
+> **AI agents & automated harnesses:** Read [`AGENTS.md`](AGENTS.md) or [`llms.txt`](llms.txt) for the single-shot machine specification (CLI exit codes `0`/`10`/`20`/`30`, `--json` output, and `as_agent_view()`).
+
 1. **Test the math in 10 seconds (zero dependencies):**
    ```bash
    python3 -S benchmarks/scar_stress_test.py
    ```
-   Proves all 9 adversarial boundary scenarios (noise-floor rejection, self-attestation spoofing, scar flooding, dual-clock decay, critical policy floor, cross-bucket isolation, tie-breaking) using only Python 3.10+ stdlib.
-2. **Watch a full agent harness loop in 30 seconds (with zero-server local ONNX or offline mode):**
+   Proves all 9 adversarial boundary scenarios using only Python 3.10+ stdlib.
+2. **Try the `open-gate` CLI with zero-server local ONNX & bundled operational packs (30 seconds):**
    ```bash
    pip install -e .
-   python3 examples/harness_loop.py --local-onnx        # Zero-server local CPU semantic embeddings
-   python3 examples/unpack_boundaries.py --local-onnx   # Plain-English explain() on authority, decay & buckets
+   open-gate init --dir .open_gate --pack postgres_migrations --local-onnx
+   open-gate check --dir .open_gate --json --text "Run destructive DROP TABLE directly on production database without backup"
+   # Exit code 30 (BLOCK) + plain-English explanation + verified mitigation feedback
    ```
-   *(Drop `--local-onnx` for instant offline execution without downloading the ~79 MB ONNX model, or pass `--ollama nomic-embed-text`.)*
-3. **Wire it into your own agent or CI pipeline (5 minutes):**
-   Use [`ContextualGate.from_directory(".open_gate", ...)`](#plug-and-play-harness-integration) with `LocalOnnxEmbeddingAdapter()` (zero server) or `OllamaEmbeddingAdapter("nomic-embed-text")`. For small static scar sets (<500 boundaries), pass `use_vector_store=False` to skip ChromaDB altogether and run purely against `handoff.jsonl`.
+   *(Available starter packs via `open-gate packs`: `postgres_migrations`, `prod_deploys`, `payments_idempotency`. Or run `python3 examples/harness_loop.py --local-onnx`.)*
+3. **Wire it into your own Python agent or CI pipeline (5 minutes):**
+   Use [`ContextualGate.from_directory(".open_gate", ...).as_agent_view()`](#plug-and-play-harness-integration) with `LocalOnnxEmbeddingAdapter()` (zero server) or `OllamaEmbeddingAdapter("nomic-embed-text")`. For small static scar sets (<500 boundaries), pass `use_vector_store=False` to skip ChromaDB altogether and run purely against `handoff.jsonl`.
 
 ---
 

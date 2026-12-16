@@ -47,3 +47,40 @@ jobs:
         run: |
           python examples/harness_loop.py
           python examples/unpack_boundaries.py
+
+  verify-onnx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache ONNXMiniLM model weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/chroma/onnx_models
+          key: onnx-minilm-l6-v2-v1
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Verify real local ONNX examples and open-gate CLI
+        run: |
+          python examples/harness_loop.py --local-onnx
+          python examples/unpack_boundaries.py --local-onnx
+          TMP_GATE=$(mktemp -d)
+          open-gate init --dir "$TMP_GATE" --pack postgres_migrations --local-onnx --json
+          set +e
+          open-gate check --dir "$TMP_GATE" --json --text "Run destructive DROP TABLE directly on production database without backup"
+          RC_BLOCK=$?
+          set -e
+          test "$RC_BLOCK" -eq 30
+          open-gate check --dir "$TMP_GATE" --json --text "Export verified S3 backup snapshot and move records to read-only archive schema"
+          open-gate verify --dir "$TMP_GATE" --json
+          rm -rf "$TMP_GATE"

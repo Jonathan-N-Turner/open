@@ -379,14 +379,18 @@ def score_buckets(
         )
         raw_pressures: list[float] = []
         residual_pressures: list[float] = []
-        matched_ids: set[str] = set()
+        matched_ids_ordered: list[str] = []
+        seen_matched_ids: set[str] = set()
         applied_ids: set[str] = set()
         rejected_ids: set[str] = set()
         max_rank = 0
 
         for cluster in clusters:
             raw_pressures.append(cluster.pressure)
-            matched_ids.update(cluster.member_ids)
+            for mid in (cluster.leader_id, *cluster.member_ids):
+                if mid not in seen_matched_ids:
+                    seen_matched_ids.add(mid)
+                    matched_ids_ordered.append(mid)
             max_rank = max(max_rank, cluster.authority_rank)
 
             best_attenuation = 0.0
@@ -452,7 +456,7 @@ def score_buckets(
                 raw_pressure=_noisy_or(raw_pressures),
                 residual_pressure=_noisy_or(residual_pressures),
                 max_authority_rank=max_rank,
-                matched_scar_ids=tuple(sorted(matched_ids)),
+                matched_scar_ids=tuple(matched_ids_ordered),
                 deduplicated_clusters=len(clusters),
                 applied_antidote_ids=tuple(sorted(applied_ids)),
                 rejected_antidote_ids=tuple(sorted(rejected_ids)),

@@ -35,6 +35,9 @@ dev = [
     "mypy>=1.10",
 ]
 
+[project.scripts]
+open-gate = "scar_gate.cli:main"
+
 [project.urls]
 Repository = "https://github.com/Jonathan-N-Turner/open"
 
