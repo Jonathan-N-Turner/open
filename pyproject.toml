@@ -27,6 +27,7 @@ classifiers = [
 dependencies = [
     "pydantic>=2.0,<3.0",
     "chromadb>=0.5.0",
+    "tokenizers<1",
 ]
 
 [project.optional-dependencies]
